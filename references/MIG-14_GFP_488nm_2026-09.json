@@ -1,0 +1,125 @@
+{
+  "schema_version": 1,
+  "name": "MIG-14_GFP_488nm_2026-09",
+  "date_measured": "2026-09-01",
+  "notes": "GFP: brightest 1% of pixels in 4 MIG-14::GFP standards (RT2702), autofluorescence stripped by the non-negativity bound. Autofluorescence: brightest 1% of pixels in 3 N2 standards (no GFP). Reproduces the previously established references at r=0.999 (GFP) / r=0.9999 (autofluorescence).",
+  "bands": [
+    "500-Ch1",
+    "500-Ch2",
+    "516-Ch1",
+    "516-Ch2",
+    "532-Ch1",
+    "532-Ch2",
+    "548-Ch1",
+    "548-Ch2",
+    "563-Ch1",
+    "563-Ch2",
+    "579-Ch1",
+    "579-Ch2",
+    "595-Ch1",
+    "595-Ch2"
+  ],
+  "wavelengths_nm": [
+    500,
+    500,
+    516,
+    516,
+    532,
+    532,
+    548,
+    548,
+    563,
+    563,
+    579,
+    579,
+    595,
+    595
+  ],
+  "spectra": {
+    "gfp": [
+      0.018278008996043035,
+      0.17394847511450565,
+      0.07272729770977576,
+      0.09061130233222149,
+      0.10742334168935479,
+      0.03435735690621706,
+      0.12352702410441248,
+      0.006295837001931958,
+      0.12216401154550609,
+      0.005877051313073259,
+      0.12148080140324387,
+      0.0027624530448045206,
+      0.1205470388389102,
+      0.0
+    ],
+    "autofluor": [
+      0.0014860801165923476,
+      0.16023239493370056,
+      0.011908327229321003,
+      0.15102024376392365,
+      0.0304429791867733,
+      0.12445760518312454,
+      0.049605708569288254,
+      0.09434493631124496,
+      0.04631948098540306,
+      0.08567947149276733,
+      0.057611752301454544,
+      0.07152382284402847,
+      0.07202265411615372,
+      0.043344564735889435
+    ]
+  },
+  "angle_deg": 43.525,
+  "condition_number": 2.505,
+  "acquisition": {
+    "pixel_size_nm": 99.0358,
+    "bit_depth": [
+      "8"
+    ],
+    "laser_nm": [
+      "488"
+    ],
+    "attenuation": [
+      0.985
+    ],
+    "detector_gain": [
+      650.0,
+      650.0
+    ],
+    "digital_gain": [
+      1.0
+    ],
+    "pinhole_um": [
+      44.31
+    ],
+    "pinhole_airy": [
+      1.065
+    ],
+    "dwell_us": [
+      2.061,
+      1.03
+    ],
+    "average_frames": [
+      "5"
+    ],
+    "magnification": [
+      "63"
+    ],
+    "numerical_aperture": [
+      "1.4"
+    ]
+  },
+  "sources": {
+    "gfp": [
+      "data/std/Finger print Images/RT2702 snx-1_mig-14-GFP/mig-14_GFP/Snap-2318.czi",
+      "data/std/Finger print Images/RT2702 snx-1_mig-14-GFP/mig-14_GFP/Snap-2320.czi",
+      "data/std/Finger print Images/RT2702 snx-1_mig-14-GFP/mig-14_GFP/Snap-2322.czi",
+      "data/std/Finger print Images/RT2702 snx-1_mig-14-GFP/mig-14_GFP/Snap-2325.czi"
+    ],
+    "autofluor": [
+      "data/std/Finger print Images/N2/MIG-14-GFP/Snap-2310.czi",
+      "data/std/Finger print Images/N2/MIG-14-GFP/Snap-2312.czi",
+      "data/std/Finger print Images/N2/MIG-14-GFP/Snap-2314.czi"
+    ]
+  }
+}
