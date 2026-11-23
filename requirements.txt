@@ -1,0 +1,13 @@
+# Floors reflect the oldest API this code actually needs, not the newest tested.
+# Verified working on: numpy 2.5.1, scipy 1.18.0, scikit-image 0.26.0,
+# czifile 2026.8.16, tifffile 2026.7.14, matplotlib 3.11.1, imagecodecs 2026.8.16
+# (Python 3.13, macOS).  scikit-image renamed remove_small_objects' parameter and
+# changed its boundary semantics across versions; intestinal_gfp.core.remove_small
+# implements that step directly so any 0.19+ release behaves identically.
+numpy>=1.24
+scipy>=1.9
+scikit-image>=0.19
+czifile>=2019.7
+tifffile>=2021.7
+matplotlib>=3.5
+imagecodecs>=2021.7

@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""Intestinal endosomal GFP analyser - GUI and command line.
+
+GUI:  python app.py
+CLI:  python app.py --cli --input <folder-or-files> --output <folder> [options]
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import argparse
+import threading
+import traceback
+import datetime as _dt
+
+APP_NAME = "Intestinal endosomal GFP analyser"
+
+# Make the bundled package importable when frozen by PyInstaller.
+if getattr(sys, "frozen", False):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(sys.executable)))
+else:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from intestinal_gfp import __version__
+from intestinal_gfp import references as refmod
+from intestinal_gfp.pipeline import Params
+from intestinal_gfp.batch import run_batch, group_by_prefix, group_by_folder
+
+TITLE = f"{APP_NAME} v{__version__}"
+SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".intestinal_gfp_settings.json")
+
+
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
+
+def collect_czis(inputs: list, recursive: bool = True) -> list:
+    """Expand folders and globs into a sorted list of CZI paths."""
+    out = []
+    for item in inputs:
+        if os.path.isdir(item):
+            if recursive:
+                for r, _d, fs in os.walk(item):
+                    out += [os.path.join(r, f) for f in fs if f.lower().endswith(".czi")]
+            else:
+                out += [os.path.join(item, f) for f in os.listdir(item)
+                        if f.lower().endswith(".czi")]
+        elif item.lower().endswith(".czi"):
+            out.append(item)
+    # ZEN writes unmixed companions that hold only component planes, not raw bands
+    kept = [p for p in out if "_Unmixing" not in os.path.basename(p)]
+    collect_czis.last_filtered = sorted(set(out) - set(kept))
+    return sorted(set(kept))
+
+
+collect_czis.last_filtered = []
+
+
+def load_settings() -> dict:
+    import json
+    try:
+        with open(SETTINGS_FILE) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def save_settings(d: dict):
+    import json
+    try:
+        with open(SETTINGS_FILE, "w") as fh:
+            json.dump(d, fh, indent=2)
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Self-test
+# --------------------------------------------------------------------------- #
+
+def run_selftest() -> int:
+    """Import everything the analysis needs and verify the maths on synthetic data.
+
+    A frozen build can start up and still be missing a module that is only reached
+    deep inside an analysis.  This exercises each one for real.
+    """
+    failures = []
+    print(f"{TITLE} — self-test")
+
+    mods = ["numpy", "scipy", "scipy.optimize", "scipy.ndimage", "skimage",
+            "skimage.filters", "skimage.morphology", "skimage.measure",
+            "skimage.segmentation", "skimage.draw", "czifile", "tifffile",
+            "matplotlib", "matplotlib.backends.backend_agg",
+            "intestinal_gfp.core", "intestinal_gfp.references",
+            "intestinal_gfp.pipeline", "intestinal_gfp.batch", "intestinal_gfp.shape"]
+    for m in mods:
+        try:
+            __import__(m)
+        except Exception as exc:
+            failures.append(f"import {m}: {exc}")
+    try:
+        __import__("tkinter")
+        print("  tkinter               available")
+    except Exception as exc:
+        print(f"  tkinter               NOT available ({exc}) — GUI will not start, "
+              f"--cli still works")
+    try:
+        __import__("intestinal_gfp.refbuilder")
+    except Exception as exc:
+        print(f"  reference builder     unavailable ({exc})")
+    print(f"  modules               {len(mods) - len([f for f in failures])}/{len(mods)} imported")
+
+    if not failures:
+        import numpy as np
+        from intestinal_gfp.core import (unmix, spectral_angle, condition_number,
+                                         intestine_mask, segment_puncta, despike)
+        from intestinal_gfp.shape import shape_factors
+
+        rng = np.random.default_rng(0)
+        refs = np.stack([np.linspace(1.0, 0.2, 14), np.linspace(0.2, 1.0, 14)])
+        refs /= refs.sum(axis=1, keepdims=True)
+        truth = rng.uniform(0, 50, (2, 64, 64)).astype(np.float32)
+        stack = np.einsum("cb,cij->bij", refs, truth).astype(np.float32)
+        got, resid = unmix(stack, refs)
+        err = float(np.abs(got - truth).max())
+        print(f"  unmixing recovery     max abs error {err:.2e}")
+        if err > 1e-3:
+            failures.append(f"unmixing recovered abundances to only {err:.2e}")
+        if resid.max() > 1e-3:
+            failures.append(f"residual of an exact mixture should be ~0, got {resid.max():.2e}")
+
+        ang = spectral_angle(refs[0], refs[1])
+        print(f"  spectral angle        {ang:.2f} deg   condition number "
+              f"{condition_number(refs):.2f}")
+        if not (10 < ang < 90):
+            failures.append(f"implausible spectral angle {ang}")
+
+        # the synthetic region must exceed the default 40 um^2 minimum ROI area,
+        # which at ~99 nm/px is about 4080 pixels
+        af = np.zeros((160, 160), np.float32); af[20:120, 20:120] = 30
+        af += rng.normal(0, 1, af.shape).astype(np.float32)
+        gfp = np.zeros((160, 160), np.float32)
+        for cy, cx in [(50, 50), (60, 70), (75, 55)]:
+            gfp[cy - 1:cy + 2, cx - 1:cx + 2] = 80
+        roi, _, _ = intestine_mask(af, 99.0)
+        lbl, _ = segment_puncta(gfp, roi, 99.0, min_area_um2=0.02)
+        sf = shape_factors(gfp, roi, 99.0, min_area_um2=0.02)
+        print(f"  ROI segmentation      {roi.mean()*100:.1f}% of field")
+        print(f"  puncta detection      {lbl.max()} object(s) found (3 planted)")
+        print(f"  shape factors         {len([k for k, v in sf.items() if v == v])} of "
+              f"{len(sf)} finite")
+        if not roi.any():
+            failures.append("intestine_mask found no region in a synthetic image")
+        if lbl.max() == 0:
+            failures.append("segment_puncta found no objects in a synthetic image")
+        _, n = despike(gfp)
+        print(f"  despike               ran ({n} px replaced)")
+
+    if failures:
+        print("\nFAILED:")
+        for f in failures:
+            print("  - " + f)
+        return 1
+    print("\nself-test passed")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+
+def main_cli(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="app.py --cli", description=TITLE)
+    ap.add_argument("--cli", action="store_true", help="run without the GUI")
+    # not marked required so that --list-references works on its own; checked below
+    ap.add_argument("--input", nargs="+", help="CZI files and/or folders to analyse")
+    ap.add_argument("--output", help="output folder")
+    ap.add_argument("--references", default=None, help="references folder")
+    ap.add_argument("--reference-set", default=None,
+                    help="reference set name or JSON path (default: most recent)")
+    ap.add_argument("--conditions", choices=["prefix", "folder", "none"], default="folder",
+                    help="how to group files into conditions")
+    ap.add_argument("--no-recursive", action="store_true")
+    ap.add_argument("--list-references", action="store_true")
+    ap.add_argument("--selftest", action="store_true",
+                    help="import every analysis module and run a synthetic unmixing; "
+                         "exits non-zero if anything is missing or wrong")
+    # analysis parameters
+    ap.add_argument("--roi-smooth-um", type=float, default=Params.roi_smooth_um)
+    ap.add_argument("--roi-dilate-um", type=float, default=Params.roi_dilate_um)
+    ap.add_argument("--roi-min-area-um2", type=float, default=Params.roi_min_area_um2)
+    ap.add_argument("--roi-keep-largest", action="store_true")
+    ap.add_argument("--puncta-k-sigma", type=float, default=Params.puncta_k_sigma)
+    ap.add_argument("--puncta-min-area-um2", type=float, default=Params.puncta_min_area_um2)
+    ap.add_argument("--angle-warn-deg", type=float, default=Params.angle_warn_deg)
+    ap.add_argument("--stale-days", type=int, default=Params.stale_days)
+    ap.add_argument("--strict-settings-match", action="store_true")
+    ap.add_argument("--no-shape-factors", action="store_true")
+    ap.add_argument("--shape-stability", action="store_true")
+    ap.add_argument("--no-tifs", action="store_true")
+    ap.add_argument("--no-qc", action="store_true")
+    a = ap.parse_args(argv)
+
+    if a.selftest:
+        return run_selftest()
+
+    folder = a.references or refmod.default_folder()
+    sets = refmod.list_sets(folder)
+    if a.list_references:
+        if not sets:
+            print(f"no reference sets in {folder}")
+        for s in sets:
+            print(f"{s.label()}   cond={s.condition_number:.2f}   {s.path}")
+        return 0
+    missing = [n for n, v in (("--input", a.input), ("--output", a.output)) if not v]
+    if missing:
+        print(f"ERROR: {' and '.join(missing)} required for an analysis run.", file=sys.stderr)
+        return 2
+    if not sets:
+        print(f"ERROR: no reference sets found in {folder}. Build one first "
+              f"(GUI: 'Build reference set').", file=sys.stderr)
+        return 2
+
+    if a.reference_set:
+        if os.path.isfile(a.reference_set):
+            refset = refmod.ReferenceSet.load(a.reference_set)
+        else:
+            match = [s for s in sets if s.name == a.reference_set]
+            if not match:
+                print(f"ERROR: reference set '{a.reference_set}' not found. Available: "
+                      f"{[s.name for s in sets]}", file=sys.stderr)
+                return 2
+            refset = match[0]
+    else:
+        refset = sets[0]
+
+    files = collect_czis(a.input, recursive=not a.no_recursive)
+    if collect_czis.last_filtered:
+        print(f"note: ignored {len(collect_czis.last_filtered)} *_Unmixing.czi file(s) - "
+              f"these hold only ZEN's component planes, not the raw lambda stack, and "
+              f"ZEN auto-scales them per image. Point the analysis at the matching raw CZIs.")
+    if not files:
+        if collect_czis.last_filtered:
+            print("ERROR: every CZI given was a ZEN *_Unmixing.czi companion; none hold "
+                  "raw spectral data. Use the raw Snap-NNNN.czi files instead.",
+                  file=sys.stderr)
+        else:
+            print("ERROR: no CZI files found in the given input.", file=sys.stderr)
+        return 2
+
+    if a.conditions == "prefix":
+        conds = group_by_prefix(files)
+    elif a.conditions == "folder":
+        conds = group_by_folder(files)
+    else:
+        conds = {}
+
+    params = Params(
+        roi_smooth_um=a.roi_smooth_um, roi_dilate_um=a.roi_dilate_um,
+        roi_min_area_um2=a.roi_min_area_um2, roi_keep_largest=a.roi_keep_largest,
+        puncta_k_sigma=a.puncta_k_sigma, puncta_min_area_um2=a.puncta_min_area_um2,
+        angle_warn_deg=a.angle_warn_deg, stale_days=a.stale_days,
+        strict_settings_match=a.strict_settings_match,
+        shape_factors=not a.no_shape_factors, shape_stability=a.shape_stability,
+        save_tifs=not a.no_tifs, save_qc=not a.no_qc)
+
+    print(f"{TITLE}")
+    print(f"reference set : {refset.label()}  (condition number {refset.condition_number:.2f})")
+    print(f"files         : {len(files)}")
+    print(f"output        : {a.output}\n")
+
+    def prog(i, n, name):
+        if i < n:
+            print(f"  [{i+1}/{n}] {name}", flush=True)
+
+    res = run_batch(files, refset, params, a.output, conditions=conds,
+                    progress=prog, on_warning=lambda m: print(f"  WARNING: {m}", flush=True))
+
+    print(f"\nanalysed {len(res['rows'])} images, skipped {len(res['skipped'])}")
+    print("median residual fraction inside ROI:")
+    for k, v in res["residual_summary"].items():
+        print(f"  {k:24s} {v:.4f}")
+    flagged = [r["file"] for r in res["rows"] if r.get("residual_flag") == "HIGH"]
+    if flagged:
+        print(f"high-residual images (>1.5x batch median): {', '.join(flagged)}")
+    print(f"\nwrote {a.output}/per_animal.csv and run_settings.txt")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# GUI
+# --------------------------------------------------------------------------- #
+
+class App:
+    def __init__(self, root):
+        import tkinter as tk
+        from tkinter import ttk
+        self.tk, self.ttk = tk, ttk
+        self.root = root
+        root.title(TITLE)
+        self.settings = load_settings()
+        self.files = []
+        self.ref_folder = self.settings.get("ref_folder") or refmod.default_folder()
+        self.sets = refmod.list_sets(self.ref_folder)
+
+        pad = dict(padx=8, pady=4)
+        frm = ttk.Frame(root)
+        frm.grid(row=0, column=0, sticky="nsew")
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(0, weight=1)
+        frm.columnconfigure(1, weight=1)
+
+        r = 0
+        ttk.Label(frm, text="1. Choose images", font=("", 11, "bold")).grid(
+            row=r, column=0, columnspan=3, sticky="w", **pad)
+        r += 1
+        bar = ttk.Frame(frm); bar.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Button(bar, text="Add files...", command=self.add_files).pack(side="left")
+        ttk.Button(bar, text="Add folder...", command=self.add_folder).pack(side="left", padx=4)
+        ttk.Button(bar, text="Remove selected", command=self.remove_selected).pack(side="left")
+        ttk.Button(bar, text="Clear", command=self.clear_files).pack(side="left", padx=4)
+        r += 1
+        self.listbox = tk.Listbox(frm, height=9, selectmode="extended", width=96)
+        self.listbox.grid(row=r, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(r, weight=1)
+        r += 1
+        self.count_lbl = ttk.Label(frm, text="no files chosen")
+        self.count_lbl.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+
+        r += 1
+        ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
+        r += 1
+        ttk.Label(frm, text="2. Reference set", font=("", 11, "bold")).grid(
+            row=r, column=0, columnspan=3, sticky="w", **pad)
+        r += 1
+        self.ref_var = tk.StringVar()
+        self.ref_combo = ttk.Combobox(frm, textvariable=self.ref_var, state="readonly",
+                                      values=[s.label() for s in self.sets], width=62)
+        self.ref_combo.grid(row=r, column=0, columnspan=2, sticky="ew", **pad)
+        self.ref_combo.bind("<<ComboboxSelected>>", lambda e: self.update_ref_info())
+        ttk.Button(frm, text="Build reference set...", command=self.build_reference).grid(
+            row=r, column=2, sticky="e", **pad)
+        last = self.settings.get("last_reference")
+        if self.sets:
+            names = [s.name for s in self.sets]
+            self.ref_combo.current(names.index(last) if last in names else 0)
+        r += 1
+        self.ref_info = ttk.Label(frm, text="", foreground="#333")
+        self.ref_info.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+
+        r += 1
+        ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
+        r += 1
+        ttk.Label(frm, text="3. Settings", font=("", 11, "bold")).grid(
+            row=r, column=0, columnspan=3, sticky="w", **pad)
+        r += 1
+        grid = ttk.Frame(frm); grid.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        self.vars = {}
+        fields = [("puncta_k_sigma", "puncta threshold (k·σ)", 2.5),
+                  ("puncta_min_area_um2", "min object area (µm²)", 0.078),
+                  ("roi_smooth_um", "ROI smoothing (µm)", 2.0),
+                  ("roi_dilate_um", "ROI dilation (µm)", 1.2),
+                  ("roi_min_area_um2", "ROI min area (µm²)", 40.0),
+                  ("angle_warn_deg", "warn if angle below (°)", 38.0),
+                  ("stale_days", "warn if reference older than (days)", 90)]
+        for i, (key, lab, default) in enumerate(fields):
+            ttk.Label(grid, text=lab).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=4, pady=2)
+            v = tk.StringVar(value=str(self.settings.get(key, default)))
+            ttk.Entry(grid, textvariable=v, width=10).grid(
+                row=i // 2, column=(i % 2) * 2 + 1, sticky="w", padx=4, pady=2)
+            self.vars[key] = v
+        r += 1
+        opts = ttk.Frame(frm); opts.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        self.shape_var = tk.BooleanVar(value=True)
+        self.stability_var = tk.BooleanVar(value=False)
+        self.strict_var = tk.BooleanVar(value=False)
+        self.largest_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="shape factors", variable=self.shape_var).pack(side="left")
+        ttk.Checkbutton(opts, text="shape stability scan (slow)",
+                        variable=self.stability_var).pack(side="left", padx=8)
+        ttk.Checkbutton(opts, text="refuse any settings mismatch",
+                        variable=self.strict_var).pack(side="left")
+        ttk.Checkbutton(opts, text="ROI: largest region only",
+                        variable=self.largest_var).pack(side="left", padx=8)
+
+        r += 1
+        ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
+        r += 1
+        ttk.Label(frm, text="4. Output folder", font=("", 11, "bold")).grid(
+            row=r, column=0, columnspan=3, sticky="w", **pad)
+        r += 1
+        self.out_var = tk.StringVar(value=self.settings.get("outdir", ""))
+        ttk.Entry(frm, textvariable=self.out_var).grid(row=r, column=0, columnspan=2,
+                                                       sticky="ew", **pad)
+        ttk.Button(frm, text="Choose...", command=self.choose_out).grid(
+            row=r, column=2, sticky="e", **pad)
+
+        r += 1
+        self.run_btn = ttk.Button(frm, text="Run analysis", command=self.run)
+        self.run_btn.grid(row=r, column=0, sticky="w", **pad)
+        self.prog = ttk.Progressbar(frm, mode="determinate")
+        self.prog.grid(row=r, column=1, columnspan=2, sticky="ew", **pad)
+        r += 1
+        self.log = tk.Text(frm, height=9, width=96, wrap="word")
+        self.log.grid(row=r, column=0, columnspan=3, sticky="nsew", **pad)
+        frm.rowconfigure(r, weight=1)
+
+        self.update_ref_info()
+        if not self.sets:
+            self.say(f"No reference sets found in {self.ref_folder}.\n"
+                     f"Use 'Build reference set...' before running an analysis.")
+
+    # ---------------- file selection ---------------- #
+    def add_files(self):
+        from tkinter import filedialog
+        fs = filedialog.askopenfilenames(title="Choose CZI images",
+                                         filetypes=[("Carl Zeiss Image", "*.czi")])
+        self._add(list(fs))
+
+    def add_folder(self):
+        from tkinter import filedialog
+        d = filedialog.askdirectory(title="Choose a folder of CZI images")
+        if d:
+            self._add(collect_czis([d]))
+
+    def _add(self, paths):
+        new = [p for p in paths if p not in self.files]
+        skipped = [p for p in paths if "_Unmixing" in os.path.basename(p)]
+        self.files += [p for p in new if "_Unmixing" not in os.path.basename(p)]
+        self.refresh_list()
+        if skipped:
+            self.say(f"ignored {len(skipped)} *_Unmixing.czi file(s): these hold only "
+                     f"ZEN's component planes, not the raw lambda stack.")
+
+    def remove_selected(self):
+        for i in sorted(self.listbox.curselection(), reverse=True):
+            del self.files[i]
+        self.refresh_list()
+
+    def clear_files(self):
+        self.files = []
+        self.refresh_list()
+
+    def refresh_list(self):
+        self.listbox.delete(0, "end")
+        for f in self.files:
+            self.listbox.insert("end", f)
+        self.count_lbl.config(
+            text=(f"{len(self.files)} file(s) chosen" if self.files else "no files chosen"))
+
+    def choose_out(self):
+        from tkinter import filedialog
+        d = filedialog.askdirectory(title="Choose an output folder")
+        if d:
+            self.out_var.set(d)
+
+    # ---------------- reference set ---------------- #
+    def current_set(self):
+        if not self.sets:
+            return None
+        i = self.ref_combo.current()
+        return self.sets[max(i, 0)]
+
+    def update_ref_info(self):
+        s = self.current_set()
+        if s is None:
+            self.ref_info.config(text="no reference set selected", foreground="#a00")
+            return
+        age = s.age_days()
+        msg = (f"angle {s.angle_deg:.1f}°   condition number {s.condition_number:.2f}   "
+               f"{len(s.bands)} channels   measured {s.date_measured}"
+               f"{f' ({age} days ago)' if age is not None else ''}")
+        warn = s.check_quality(angle_warn=self._f("angle_warn_deg", 38.0),
+                               stale_days=int(self._f("stale_days", 90)))
+        self.ref_info.config(text=msg + ("    ⚠ " + " ".join(warn) if warn else ""),
+                             foreground="#a00" if warn else "#333")
+
+    def build_reference(self):
+        from tkinter import messagebox
+        try:
+            from intestinal_gfp.refbuilder import open_builder
+        except Exception as exc:
+            messagebox.showerror(TITLE, f"reference builder unavailable: {exc}")
+            return
+        open_builder(self.root, self.ref_folder, on_saved=self._reloaded)
+
+    def _reloaded(self, name):
+        self.sets = refmod.list_sets(self.ref_folder)
+        self.ref_combo.config(values=[s.label() for s in self.sets])
+        names = [s.name for s in self.sets]
+        if name in names:
+            self.ref_combo.current(names.index(name))
+        self.update_ref_info()
+        self.say(f"saved reference set '{name}'")
+
+    # ---------------- run ---------------- #
+    def _f(self, key, default):
+        try:
+            return float(self.vars[key].get())
+        except Exception:
+            return default
+
+    def say(self, msg):
+        self.log.insert("end", msg.rstrip() + "\n")
+        self.log.see("end")
+        self.root.update_idletasks()
+
+    def run(self):
+        from tkinter import messagebox
+        s = self.current_set()
+        if s is None:
+            messagebox.showerror(TITLE, "Build or choose a reference set first.")
+            return
+        if not self.files:
+            messagebox.showerror(TITLE, "Choose at least one CZI image.")
+            return
+        outdir = self.out_var.get().strip()
+        if not outdir:
+            messagebox.showerror(TITLE, "Choose an output folder.")
+            return
+
+        mode = self._ask_conditions()
+        if mode is None:
+            return
+        conds = (group_by_prefix(self.files) if mode == "prefix"
+                 else group_by_folder(self.files) if mode == "folder" else {})
+        if conds:
+            groups = {}
+            for f, c in conds.items():
+                groups.setdefault(c, []).append(f)
+            self.say("conditions: " + ", ".join(f"{k} (n={len(v)})" for k, v in sorted(groups.items())))
+
+        params = Params(
+            roi_smooth_um=self._f("roi_smooth_um", 2.0),
+            roi_dilate_um=self._f("roi_dilate_um", 1.2),
+            roi_min_area_um2=self._f("roi_min_area_um2", 40.0),
+            roi_keep_largest=self.largest_var.get(),
+            puncta_k_sigma=self._f("puncta_k_sigma", 2.5),
+            puncta_min_area_um2=self._f("puncta_min_area_um2", 0.078),
+            angle_warn_deg=self._f("angle_warn_deg", 38.0),
+            stale_days=int(self._f("stale_days", 90)),
+            strict_settings_match=self.strict_var.get(),
+            shape_factors=self.shape_var.get(),
+            shape_stability=self.stability_var.get())
+
+        save_settings({**self.settings, "last_reference": s.name, "outdir": outdir,
+                       "ref_folder": self.ref_folder,
+                       **{k: v.get() for k, v in self.vars.items()}})
+
+        self.run_btn.config(state="disabled")
+        self.prog.config(maximum=len(self.files), value=0)
+
+        def work():
+            try:
+                res = run_batch(self.files, s, params, outdir, conditions=conds,
+                                progress=lambda i, n, nm: self._progress(i, n, nm),
+                                on_warning=lambda m: self.say("WARNING: " + m))
+                self.say(f"\nanalysed {len(res['rows'])}, skipped {len(res['skipped'])}")
+                for k, v in res["residual_summary"].items():
+                    self.say(f"  median residual, {k}: {v:.4f}")
+                flagged = [r["file"] for r in res["rows"] if r.get("residual_flag") == "HIGH"]
+                if flagged:
+                    self.say("high residual (>1.5x batch median): " + ", ".join(flagged))
+                self.say(f"wrote {os.path.join(outdir, 'per_animal.csv')}")
+            except Exception:
+                self.say("ERROR:\n" + traceback.format_exc())
+            finally:
+                self.run_btn.config(state="normal")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _progress(self, i, n, name):
+        self.prog.config(value=i)
+        if i < n:
+            self.say(f"[{i+1}/{n}] {name}")
+
+    def _ask_conditions(self):
+        tk, ttk = self.tk, self.ttk
+        win = tk.Toplevel(self.root)
+        win.title("Group files into conditions")
+        win.transient(self.root)
+        win.grab_set()
+        choice = {"mode": None}
+        ttk.Label(win, text="How should these files be grouped into conditions?",
+                  font=("", 11, "bold")).pack(anchor="w", padx=12, pady=(12, 4))
+        var = tk.StringVar(value="folder")
+        pre = group_by_prefix(self.files)
+        fol = group_by_folder(self.files)
+        for mode, label, mapping in (("folder", "By containing folder", fol),
+                                     ("prefix", "By filename prefix", pre),
+                                     ("none", "Do not group", None)):
+            txt = label
+            if mapping:
+                uniq = sorted(set(mapping.values()))
+                txt += "   →  " + ", ".join(uniq[:4]) + (" ..." if len(uniq) > 4 else "")
+            ttk.Radiobutton(win, text=txt, variable=var, value=mode).pack(
+                anchor="w", padx=18, pady=2)
+        bar = ttk.Frame(win); bar.pack(anchor="e", padx=12, pady=12)
+
+        def ok():
+            choice["mode"] = var.get(); win.destroy()
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="left", padx=4)
+        ttk.Button(bar, text="Continue", command=ok).pack(side="left")
+        self.root.wait_window(win)
+        return choice["mode"]
+
+
+def main_gui() -> int:
+    import tkinter as tk
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    if any(f in sys.argv for f in ("--cli", "--list-references", "--selftest")):
+        sys.exit(main_cli())
+    sys.exit(main_gui())
