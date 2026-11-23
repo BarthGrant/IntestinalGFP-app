@@ -1,0 +1,362 @@
+"""Core analysis for intestinal endosomal GFP quantification from spectral CZI images.
+
+Nothing in this module is specific to any particular GFP-tagged protein: the reporter
+is whatever the user's GFP reference spectrum describes.  Channel wavelengths, pixel
+size and acquisition settings are always read from the CZI metadata, never assumed.
+"""
+
+from __future__ import annotations
+
+import re
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, asdict
+from typing import Any
+
+import numpy as np
+import czifile
+from scipy.optimize import nnls
+from scipy import ndimage as ndi
+from skimage.filters import threshold_otsu
+from skimage.morphology import disk, closing, dilation, h_maxima
+from skimage.segmentation import watershed
+from skimage.measure import regionprops_table
+
+BAND_RE = re.compile(r"^(\d+)-Ch(\d+)$")
+
+
+def remove_small(mask: np.ndarray, min_px: int) -> np.ndarray:
+    """Drop connected components smaller than ``min_px`` pixels.
+
+    Implemented directly rather than via ``skimage.morphology.remove_small_objects``,
+    whose parameter name and boundary semantics have changed across versions; this
+    keeps behaviour identical wherever the app is installed.
+    """
+    if min_px <= 1 or not mask.any():
+        return mask
+    lbl, n = ndi.label(mask, structure=np.ones((3, 3), int))
+    if n == 0:
+        return mask
+    counts = np.bincount(lbl.ravel())
+    keep = counts >= min_px
+    keep[0] = False
+    return keep[lbl]
+
+
+# --------------------------------------------------------------------------- #
+# Metadata
+# --------------------------------------------------------------------------- #
+
+@dataclass
+class Acquisition:
+    """Acquisition settings read from CZI metadata."""
+    bands: tuple = ()             # ('500-Ch1', '500-Ch2', ...) in stored order
+    components: tuple = ()        # non-band channels (e.g. ZEN unmixed components)
+    wavelengths_nm: tuple = ()    # lambda-scan step per band
+    detectors: tuple = ()         # detector id per band
+    pixel_size_nm: float = float("nan")
+    bit_depth: Any = None
+    laser_nm: tuple = ()
+    attenuation: tuple = ()
+    detector_gain: tuple = ()
+    digital_gain: tuple = ()
+    pinhole_um: tuple = ()
+    pinhole_airy: tuple = ()
+    dwell_us: tuple = ()
+    average_frames: Any = None
+    magnification: Any = None
+    numerical_aperture: Any = None
+    date: str = ""
+    shape: tuple = ()
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    # --- comparison used by the reference-library match check ---------------- #
+    CRITICAL = ("bands",)
+    ADVISORY = ("pixel_size_nm", "bit_depth", "laser_nm", "attenuation",
+                "detector_gain", "digital_gain", "pinhole_airy", "dwell_us",
+                "average_frames", "magnification", "numerical_aperture")
+
+    def diff(self, other: "Acquisition") -> dict:
+        """Return {field: (mine, theirs)} for every field that differs."""
+        out = {}
+        for f in self.CRITICAL + self.ADVISORY:
+            a, b = getattr(self, f), getattr(other, f)
+            if isinstance(a, float) and isinstance(b, float):
+                if not (np.isnan(a) and np.isnan(b)) and not np.isclose(a, b, rtol=1e-6):
+                    out[f] = (a, b)
+            elif a != b:
+                out[f] = (a, b)
+        return out
+
+
+def _uniq(root, tag, cast=None, exclude=("0", "None", "")):
+    vals = []
+    for e in root.iter(tag):
+        t = (e.text or "").strip()
+        if not t or t in exclude:
+            continue
+        if cast is not None:
+            try:
+                t = cast(t)
+            except (TypeError, ValueError):
+                pass
+        if t not in vals:
+            vals.append(t)
+    return tuple(vals)
+
+
+def read_metadata(path: str) -> Acquisition:
+    """Read acquisition settings from a CZI file's embedded XML."""
+    cz = czifile.CziFile(path)
+    root = ET.fromstring(cz.metadata())
+
+    names = []
+    for c in root.iter("Channel"):
+        n = c.attrib.get("Name")
+        if n and n not in names:
+            names.append(n)
+    bands = tuple(n for n in names if BAND_RE.match(n))
+    comps = tuple(n for n in names if not BAND_RE.match(n))
+
+    scaling = {}
+    for e in root.iter("Distance"):
+        if e.attrib.get("Id") in ("X", "Y"):
+            v = e.find("Value")
+            if v is not None:
+                scaling[e.attrib["Id"]] = float(v.text)
+
+    return Acquisition(
+        bands=bands,
+        components=comps,
+        wavelengths_nm=tuple(int(BAND_RE.match(b).group(1)) for b in bands),
+        detectors=tuple(int(BAND_RE.match(b).group(2)) for b in bands),
+        pixel_size_nm=round(scaling.get("X", float("nan")) * 1e9, 4),
+        bit_depth=_uniq(root, "ComponentBitCount"),
+        laser_nm=_uniq(root, "Wavelength"),
+        attenuation=tuple(round(x, 4) for x in _uniq(root, "Attenuation", float)),
+        detector_gain=tuple(round(x, 1) for x in _uniq(root, "DetectorGain", float)),
+        digital_gain=tuple(round(x, 2) for x in _uniq(root, "DigitalGain", float)),
+        pinhole_um=tuple(round(x, 2) for x in _uniq(root, "PinholeSize", float)),
+        pinhole_airy=tuple(round(x, 3) for x in _uniq(root, "PinholeSizeAiry", float)),
+        dwell_us=tuple(round(x, 3) for x in _uniq(root, "PixelDwellTime", float)),
+        average_frames=_uniq(root, "AverageFrame"),
+        magnification=_uniq(root, "NominalMagnification"),
+        numerical_aperture=_uniq(root, "LensNA"),
+        date=(_uniq(root, "CreationDate") or ("",))[0][:10],
+        # czifile exposes the array shape under different names across versions
+        shape=tuple(getattr(cz, "shape", None) or getattr(cz, "_shape", None) or ()),
+    )
+
+
+def read_spectral_stack(path: str, acq: "Acquisition | None" = None) -> np.ndarray:
+    """Return the raw lambda stack as (n_bands, H, W) float32.
+
+    ZEN *_Unmixing.czi files prepend unmixed component planes before the raw bands;
+    those are skipped so the returned array always corresponds 1:1 with ``acq.bands``.
+    """
+    acq = acq or read_metadata(path)
+    arr = np.squeeze(czifile.CziFile(path).asarray()).astype(np.float32)
+    if arr.ndim != 3:
+        raise ValueError(f"{path}: expected a single-plane channel stack, got shape {arr.shape}")
+    n_band, n_comp = len(acq.bands), len(acq.components)
+    if arr.shape[0] == n_band:
+        return arr
+    if arr.shape[0] == n_band + n_comp:
+        return arr[n_comp:]
+    if n_comp and arr.shape[0] == n_comp:
+        raise ValueError(
+            f"{path}: this file stores only the {n_comp} unmixed component planes "
+            f"({', '.join(acq.components)}), not the raw lambda stack. "
+            f"Point the analysis at the matching raw CZI instead.")
+    raise ValueError(
+        f"{path}: {arr.shape[0]} planes does not match {n_band} bands "
+        f"(+{n_comp} components) named in metadata")
+
+
+def read_components(path: str, acq: "Acquisition | None" = None) -> dict:
+    """Return {component_name: image} for a ZEN-unmixed CZI (empty for raw files)."""
+    acq = acq or read_metadata(path)
+    if not acq.components:
+        return {}
+    arr = np.squeeze(czifile.CziFile(path).asarray()).astype(np.float32)
+    if arr.ndim != 3 or arr.shape[0] < len(acq.components):
+        raise ValueError(f"{path}: cannot read {len(acq.components)} components "
+                         f"from an array of shape {arr.shape}")
+    return {n: arr[i] for i, n in enumerate(acq.components)}
+
+
+# --------------------------------------------------------------------------- #
+# Unmixing
+# --------------------------------------------------------------------------- #
+
+def unmix(stack: np.ndarray, refs: np.ndarray, nonneg: bool = True):
+    """Least-squares spectral unmixing.
+
+    Parameters
+    ----------
+    stack : (n_bands, H, W)
+    refs  : (n_components, n_bands) reference spectra
+    nonneg: constrain abundances to >= 0 (recommended; ZEN does the same)
+
+    Returns
+    -------
+    abundances : (n_components, H, W)
+    residual   : (H, W) L2 norm of the unexplained part of each pixel's spectrum
+    """
+    if stack.shape[0] != refs.shape[1]:
+        raise ValueError(f"stack has {stack.shape[0]} bands, references have {refs.shape[1]}")
+    n_comp, n_band = refs.shape
+    H, W = stack.shape[1:]
+    X = stack.reshape(n_band, -1)
+
+    if nonneg and n_comp == 2:
+        # Exact vectorised non-negative least squares for two components.
+        # Active-set logic is trivial in 2-D: solve unconstrained; wherever a
+        # coefficient is negative, clamp it to zero and solve the remaining 1-D
+        # problem.  This is identical to nnls() but runs on whole images at once.
+        r0, r1 = refs[0].astype(np.float64), refs[1].astype(np.float64)
+        a00, a01, a11 = r0 @ r0, r0 @ r1, r1 @ r1
+        b0, b1 = r0 @ X, r1 @ X
+        det = a00 * a11 - a01 * a01
+        if abs(det) < 1e-12:
+            raise ValueError("reference spectra are collinear; cannot unmix")
+        x0 = (a11 * b0 - a01 * b1) / det
+        x1 = (a00 * b1 - a01 * b0) / det
+        neg0, neg1 = x0 < 0, x1 < 0
+        if neg0.any():
+            x0 = np.where(neg0, 0.0, x0)
+            x1 = np.where(neg0, np.maximum(b1 / a11, 0.0), x1)
+        if neg1.any():
+            x1 = np.where(neg1, 0.0, x1)
+            x0 = np.where(neg1, np.maximum(b0 / a00, 0.0), x0)
+        A = np.stack([x0, x1]).astype(np.float32)
+    elif nonneg:
+        A = np.zeros((n_comp, X.shape[1]), np.float32)
+        R = refs.T
+        nz = np.flatnonzero(X.any(axis=0))
+        for j in nz:
+            A[:, j] = nnls(R, X[:, j])[0]
+    else:
+        A = np.linalg.lstsq(refs.T, X, rcond=None)[0].astype(np.float32)
+
+    resid = np.linalg.norm(X - refs.T @ A, axis=0)
+    return A.reshape(n_comp, H, W), resid.reshape(H, W)
+
+
+def spectral_angle(a, b) -> float:
+    """Angle between two spectra, in degrees."""
+    a, b = np.asarray(a, float).ravel(), np.asarray(b, float).ravel()
+    c = a @ b / (np.linalg.norm(a) * np.linalg.norm(b))
+    return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
+
+
+def condition_number(refs: np.ndarray) -> float:
+    """Condition number of the unmixing problem, with references unit-normalised so
+    the value reflects shape separability rather than relative brightness."""
+    U = np.stack([r / np.linalg.norm(r) for r in np.asarray(refs, float)])
+    return float(np.linalg.cond(U.T))
+
+
+# --------------------------------------------------------------------------- #
+# Image conditioning
+# --------------------------------------------------------------------------- #
+
+def despike(img: np.ndarray, raw_total: "np.ndarray | None" = None,
+            z: float = 12.0, size: int = 5):
+    """Replace isolated unmixing blow-up pixels with a local median.
+
+    Least-squares unmixing can drive a component to a very large value at pixels where
+    the measured spectrum is near zero but ill-conditioned.  Such pixels are isolated,
+    extreme and unsupported by raw signal.  Returns (image, n_replaced).
+    """
+    med = ndi.median_filter(img, size=size)
+    resid = img - med
+    s = np.median(np.abs(resid - np.median(resid))) * 1.4826
+    if s <= 0:
+        return img, 0
+    bad = resid > z * s
+    if raw_total is not None:
+        bad &= raw_total <= np.percentile(raw_total, 50)
+    out = img.copy()
+    out[bad] = med[bad]
+    return out, int(bad.sum())
+
+
+# --------------------------------------------------------------------------- #
+# Intestine ROI
+# --------------------------------------------------------------------------- #
+
+def intestine_mask(autofluor: np.ndarray, pixel_size_nm: float,
+                   smooth_um: float = 2.0, close_um: float = 1.0,
+                   dilate_um: float = 1.2, min_area_um2: float = 40.0,
+                   keep_largest: bool = False):
+    """Segment the intestine from the unmixed autofluorescence component.
+
+    Gut-granule autofluorescence is intestine-specific, so the autofluorescence
+    component is itself an intestine marker.  Returns (mask, smoothed, threshold).
+    """
+    px_um = pixel_size_nm / 1000.0
+    sm = ndi.gaussian_filter(autofluor, max(smooth_um / px_um, 0.5))
+    thr = threshold_otsu(sm)
+    m = sm > thr
+    m = closing(m, disk(max(int(round(close_um / px_um)), 1)))
+    m = ndi.binary_fill_holes(m)
+    m = remove_small(m, int(min_area_um2 / (px_um ** 2)))
+    if keep_largest:
+        lbl, n = ndi.label(m)
+        if n > 1:
+            sizes = ndi.sum(m, lbl, range(1, n + 1))
+            m = lbl == (int(np.argmax(sizes)) + 1)
+    m = dilation(m, disk(max(int(round(dilate_um / px_um)), 1)))
+    return m.astype(bool), sm, float(thr)
+
+
+# --------------------------------------------------------------------------- #
+# Puncta
+# --------------------------------------------------------------------------- #
+
+def segment_puncta(gfp: np.ndarray, mask: np.ndarray, pixel_size_nm: float,
+                   k_sigma: float = 2.5, min_area_um2: float = 0.078,
+                   smooth_px: float = 1.0):
+    """Detect puncta inside the ROI at median + k * robust sigma of ROI pixels."""
+    px_um = pixel_size_nm / 1000.0
+    vals = gfp[mask]
+    if vals.size == 0:
+        return np.zeros(gfp.shape, np.int32), 0.0
+    med = float(np.median(vals))
+    sig = float(np.median(np.abs(vals - med)) * 1.4826)
+    thr = med + k_sigma * sig
+    sm = ndi.gaussian_filter(gfp, smooth_px) if smooth_px else gfp
+    fg = (sm > thr) & mask
+    min_px = max(int(min_area_um2 / (px_um ** 2)), 1)
+    fg = remove_small(fg, min_px)
+    seeds = h_maxima(np.where(fg, sm, 0), max(sig, 1e-6))
+    markers, _ = ndi.label(seeds)
+    lbl = watershed(-sm, markers, mask=fg)
+    # drop undersized objects, then relabel consecutively
+    if lbl.max():
+        counts = np.bincount(lbl.ravel())
+        small = np.flatnonzero(counts < min_px)
+        if small.size:
+            lbl[np.isin(lbl, small)] = 0
+        uniq = np.unique(lbl)
+        remap = np.zeros(lbl.max() + 1, np.int32)
+        remap[uniq[uniq > 0]] = np.arange(1, (uniq > 0).sum() + 1)
+        lbl = remap[lbl]
+    return lbl.astype(np.int32), thr
+
+
+def measure_puncta(label_img: np.ndarray, intensity: np.ndarray,
+                   pixel_size_nm: float) -> dict:
+    """Per-object measurements; returns a dict of equal-length arrays."""
+    keys = ("area_um2", "mean_intensity", "integrated_intensity", "max_intensity")
+    if label_img.max() == 0:
+        return {k: np.array([]) for k in keys}
+    px_um2 = (pixel_size_nm / 1000.0) ** 2
+    t = regionprops_table(label_img, intensity_image=intensity,
+                          properties=("area", "intensity_mean", "intensity_max"))
+    return dict(area_um2=t["area"] * px_um2,
+                mean_intensity=t["intensity_mean"],
+                integrated_intensity=t["intensity_mean"] * t["area"],
+                max_intensity=t["intensity_max"])
