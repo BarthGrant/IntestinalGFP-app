@@ -5,6 +5,9 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -35,7 +38,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          ./dist/IntestinalGFP/IntestinalGFP.exe --list-references --references ./dist/IntestinalGFP/references
+          ./dist/IntestinalGFP/IntestinalGFP.exe --list-references --references ./dist/IntestinalGFP/_internal/references
           echo "startup check passed"
 
       - name: Self-test inside the built binary
@@ -45,13 +48,21 @@ jobs:
           ./dist/IntestinalGFP/IntestinalGFP.exe --selftest
           echo "self-test passed inside the frozen build"
 
-      - name: Rename with version
-        shell: bash
+      - name: Rename with version and zip
+        shell: pwsh
         run: |
-          mv dist/IntestinalGFP "dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows"
+          $name = "IntestinalGFP-v${{ steps.ver.outputs.version }}-windows"
+          Rename-Item dist/IntestinalGFP $name
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: IntestinalGFP-v${{ steps.ver.outputs.version }}-windows
-          path: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows
+          path: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows.zip
           if-no-files-found: error
+
+      - name: Attach to the GitHub release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows.zip

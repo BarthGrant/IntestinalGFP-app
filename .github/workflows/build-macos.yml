@@ -1,0 +1,67 @@
+name: build-macos
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest          # Apple Silicon (M1-M4)
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"    # ships with Tk 8.6
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Check Tk
+        run: python -c "import tkinter; print('Tk', tkinter.TkVersion); assert float(tkinter.TkVersion) >= 8.6"
+
+      - name: Read version
+        id: ver
+        run: echo "version=$(python -c 'import intestinal_gfp; print(intestinal_gfp.__version__)')" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: python -m PyInstaller --clean --noconfirm intestinal_gfp.spec
+
+      # Run the frozen binary itself: a build can import cleanly in CI and still
+      # miss a module that is only reached at run time.
+      - name: Startup check
+        run: |
+          set -e
+          ./dist/IntestinalGFP/IntestinalGFP --list-references --references ./dist/IntestinalGFP/_internal/references
+          echo "startup check passed"
+
+      - name: Self-test inside the built binary
+        run: |
+          set -e
+          ./dist/IntestinalGFP/IntestinalGFP --selftest
+          echo "self-test passed inside the frozen build"
+
+      # ditto keeps the executable bits and symlinks that a plain zip would lose
+      - name: Rename with version and zip
+        run: |
+          name="IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon"
+          mv dist/IntestinalGFP "dist/$name"
+          ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon
+          path: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon.zip
+          if-no-files-found: error
+
+      - name: Attach to the GitHub release (tag builds only)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon.zip
