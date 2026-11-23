@@ -38,21 +38,21 @@ jobs:
       - name: Startup check
         run: |
           set -e
-          ./dist/IntestinalGFP/IntestinalGFP --list-references --references ./dist/IntestinalGFP/_internal/references
+          test -x dist/IntestinalGFP.app/Contents/MacOS/IntestinalGFP
+          dist/IntestinalGFP.app/Contents/MacOS/IntestinalGFP --list-references --references dist/IntestinalGFP.app/Contents/Resources/references
           echo "startup check passed"
 
-      - name: Self-test inside the built binary
+      - name: Self-test inside the built app
         run: |
           set -e
-          ./dist/IntestinalGFP/IntestinalGFP --selftest
-          echo "self-test passed inside the frozen build"
+          dist/IntestinalGFP.app/Contents/MacOS/IntestinalGFP --selftest
+          echo "self-test passed inside the built app"
 
-      # ditto keeps the executable bits and symlinks that a plain zip would lose
-      - name: Rename with version and zip
+      # ditto keeps the symlinks and executable bits a .app needs
+      - name: Zip the app with its version
         run: |
           name="IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon"
-          mv dist/IntestinalGFP "dist/$name"
-          ditto -c -k --keepParent "dist/$name" "dist/$name.zip"
+          ditto -c -k --keepParent dist/IntestinalGFP.app "dist/$name.zip"
 
       - uses: actions/upload-artifact@v4
         with:
