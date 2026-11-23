@@ -52,16 +52,24 @@ echo "== building =="
 rm -rf build dist
 "$PY" -m PyInstaller --clean --noconfirm intestinal_gfp.spec
 
-echo "== startup and self-test on the built binary =="
-if ./dist/IntestinalGFP/IntestinalGFP --list-references --references ./dist/IntestinalGFP/_internal/references \
-   && ./dist/IntestinalGFP/IntestinalGFP --selftest; then
-  echo "built binary starts, reads its reference library, and passes the self-test"
-else
-  echo "ERROR: the built binary failed its startup or self-test" >&2
+echo "== startup and self-test on the built app =="
+APP="dist/IntestinalGFP.app"
+BIN="$APP/Contents/MacOS/IntestinalGFP"
+if [ ! -x "$BIN" ]; then
+  echo "ERROR: $APP was not produced" >&2
   exit 1
 fi
+if "$BIN" --list-references --references "$APP/Contents/Resources/references" \
+   && "$BIN" --selftest; then
+  echo "built app starts, finds its built-in reference sets, and passes the self-test"
+else
+  echo "ERROR: the built app failed its startup or self-test" >&2
+  exit 1
+fi
+# the bare folder PyInstaller leaves beside the .app is not needed
+rm -rf dist/IntestinalGFP
 
 echo
-echo "Done.  The app is in dist/IntestinalGFP/"
-echo "Reference sets live in dist/IntestinalGFP/_internal/references/ - add new ones there,"
-echo "or use 'Build reference set...' in the app."
+echo "Done.  The app is dist/IntestinalGFP.app - drag it to Applications if you like."
+echo "On first launch it asks where to keep reference sets and copies the built-in"
+echo "MIG-14::GFP set there."

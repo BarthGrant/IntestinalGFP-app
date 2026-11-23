@@ -6,7 +6,12 @@
 # scipy.optimize / skimage.morphology.  The folder is larger; it works.
 
 import os
+import re
+import sys
 block_cipher = None
+
+with open(os.path.join('intestinal_gfp', '__init__.py')) as _fh:
+    VERSION = re.search(r'__version__\s*=\s*"([^"]+)"', _fh.read()).group(1)
 
 a = Analysis(
     ["app.py"],
@@ -55,3 +60,22 @@ coll = COLLECT(
     exe, a.binaries, a.zipfiles, a.datas,
     strip=False, upx=False, upx_exclude=[], name="IntestinalGFP",
 )
+
+# On macOS wrap the folder in a proper .app bundle.  Without it the build is a bare
+# Unix executable, which Finder opens by launching Terminal; console=False above only
+# takes effect inside a bundle.
+if sys.platform == "darwin":
+    app = BUNDLE(
+        coll,
+        name="IntestinalGFP.app",
+        bundle_identifier="edu.rutgers.grantlab.intestinalgfp",
+        version=VERSION,
+        info_plist={
+            "CFBundleName": "IntestinalGFP",
+            "CFBundleDisplayName": "Intestinal GFP analyser",
+            "CFBundleShortVersionString": VERSION,
+            "CFBundleVersion": VERSION,
+            "NSHighResolutionCapable": True,
+            "LSMinimumSystemVersion": "11.0",
+        },
+    )

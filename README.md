@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.0.0
+Version 1.1.0
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against
@@ -46,7 +46,11 @@ Useful flags:
 
 ## The reference library
 
-Reference sets live as JSON in `references/` next to the app. Each one stores both
+Reference sets live as JSON files in a folder you choose. On first launch the app asks
+for that folder (Documents or a shared lab folder both work), copies the built-in
+MIG-14::GFP set into it, and remembers it; **Change folder...** under the reference set
+switches to another. New sets from **Build reference set...** are saved there. From the
+command line, `--references FOLDER` overrides the remembered folder. Each set stores both
 spectra, the channel wavelengths they were measured on, the acquisition settings read
 from the source CZIs, the source file paths, the measurement date, and your name for it.
 The app remembers the last set you used.
@@ -144,7 +148,10 @@ under PyInstaller, and requires Tk 8.6+. Use a python.org interpreter or
 PYTHON=/usr/local/bin/python3 bash build_mac.sh
 ```
 
-The app lands in `dist/IntestinalGFP/`; its reference library is in `dist/IntestinalGFP/_internal/references/`. The script
+The result is `dist/IntestinalGFP.app`, a normal Mac app: double-click it (no Terminal
+window) or drag it to Applications. The built-in reference sets are inside it, read-only;
+your own sets live in the folder you choose on first launch, so rebuilding or replacing
+the app never touches them. The script
 runs the built binary's startup check and self-test and fails the build if either does.
 
 **Windows**
@@ -174,6 +181,7 @@ intestinal_gfp/
     refbuilder.py           'Build reference set' window, FIJI ROI import
 references/                 reference sets (JSON)
 intestinal_gfp.spec         PyInstaller one-folder spec
+build_mac.command           double-click Mac build launcher
 build_mac.sh                macOS build with interpreter checks
 .github/workflows/          versioned Windows build with in-binary self-test
 ```

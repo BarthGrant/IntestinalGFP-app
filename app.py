@@ -75,6 +75,16 @@ def save_settings(d: dict):
         pass
 
 
+def saved_ref_folder(settings: dict) -> "str | None":
+    """The references folder the user chose, if it still exists and is not inside
+    the program (older versions saved a path inside the build, which is read-only
+    in a Mac .app and is replaced whenever the app is rebuilt)."""
+    f = settings.get("ref_folder")
+    if f and os.path.isdir(f) and not refmod.is_inside_program(f):
+        return f
+    return None
+
+
 # --------------------------------------------------------------------------- #
 # Self-test
 # --------------------------------------------------------------------------- #
@@ -110,6 +120,14 @@ def run_selftest() -> int:
     except Exception as exc:
         print(f"  reference builder     unavailable ({exc})")
     print(f"  modules               {len(mods) - len([f for f in failures])}/{len(mods)} imported")
+    try:
+        bf = refmod.bundled_folder()
+        nb = len(refmod.list_sets(bf))
+        print(f"  bundled references    {nb} set(s) in {bf}")
+        if nb == 0:
+            failures.append(f"no bundled reference sets found (looked in {bf})")
+    except Exception as exc:
+        failures.append(f"bundled references: {exc}")
 
     if not failures:
         import numpy as np
@@ -205,7 +223,7 @@ def main_cli(argv=None) -> int:
     if a.selftest:
         return run_selftest()
 
-    folder = a.references or refmod.default_folder()
+    folder = a.references or saved_ref_folder(load_settings()) or refmod.bundled_folder()
     sets = refmod.list_sets(folder)
     if a.list_references:
         if not sets:
@@ -301,7 +319,9 @@ class App:
         root.title(TITLE)
         self.settings = load_settings()
         self.files = []
-        self.ref_folder = self.settings.get("ref_folder") or refmod.default_folder()
+        chosen = saved_ref_folder(self.settings)
+        self.ref_folder_chosen = chosen is not None
+        self.ref_folder = chosen or refmod.bundled_folder()
         self.sets = refmod.list_sets(self.ref_folder)
 
         pad = dict(padx=8, pady=4)
@@ -348,6 +368,11 @@ class App:
         r += 1
         self.ref_info = ttk.Label(frm, text="", foreground="#333")
         self.ref_info.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        r += 1
+        self.ref_folder_lbl = ttk.Label(frm, text="", foreground="#555")
+        self.ref_folder_lbl.grid(row=r, column=0, columnspan=2, sticky="w", **pad)
+        ttk.Button(frm, text="Change folder...", command=self.choose_ref_folder).grid(
+            row=r, column=2, sticky="e", **pad)
 
         r += 1
         ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
@@ -407,9 +432,62 @@ class App:
         frm.rowconfigure(r, weight=1)
 
         self.update_ref_info()
-        if not self.sets:
+        self._show_ref_folder()
+        if not self.ref_folder_chosen:
+            root.after(300, lambda: self.choose_ref_folder(first_run=True))
+        elif not self.sets:
             self.say(f"No reference sets found in {self.ref_folder}.\n"
                      f"Use 'Build reference set...' before running an analysis.")
+
+    # ---------------- reference folder ---------------- #
+    def _show_ref_folder(self):
+        if self.ref_folder_chosen:
+            self.ref_folder_lbl.config(text=f"Reference folder: {self.ref_folder}")
+        else:
+            self.ref_folder_lbl.config(
+                text="Reference folder: not chosen (using the built-in sets, read-only)")
+
+    def choose_ref_folder(self, first_run: bool = False) -> bool:
+        """Ask where reference sets should live; copy the built-in sets there."""
+        from tkinter import filedialog, messagebox
+        if first_run:
+            messagebox.showinfo(
+                TITLE,
+                "Choose a folder to keep reference sets in.\n\n"
+                "The built-in MIG-14::GFP set will be copied there, and any sets you "
+                "build will be saved there. A folder in Documents or a shared lab "
+                "folder works well. You can change it later with 'Change folder...'.",
+                parent=self.root)
+        start = self.ref_folder if self.ref_folder_chosen else os.path.expanduser("~/Documents")
+        d = filedialog.askdirectory(title="Choose a folder for reference sets",
+                                    initialdir=start if os.path.isdir(start) else os.path.expanduser("~"),
+                                    mustexist=False, parent=self.root)
+        if not d:
+            if first_run:
+                self.say("No reference folder chosen: the built-in reference sets can be "
+                         "used for analysis, but choose a folder ('Change folder...') "
+                         "before building new ones.")
+            return False
+        if refmod.is_inside_program(d):
+            messagebox.showerror(TITLE, "That folder is inside the program itself. "
+                                 "Choose a folder elsewhere, e.g. in Documents.",
+                                 parent=self.root)
+            return False
+        try:
+            copied = refmod.seed_folder(d)
+        except Exception as exc:
+            messagebox.showerror(TITLE, f"Could not use {d}: {exc}", parent=self.root)
+            return False
+        self.ref_folder, self.ref_folder_chosen = d, True
+        self.settings["ref_folder"] = d
+        save_settings(self.settings)
+        self._show_ref_folder()
+        self._reloaded(None)
+        msg = f"reference folder set to {d}"
+        if copied:
+            msg += f" (copied built-in set(s): {', '.join(copied)})"
+        self.say(msg)
+        return True
 
     # ---------------- file selection ---------------- #
     def add_files(self):
@@ -483,7 +561,12 @@ class App:
         except Exception as exc:
             messagebox.showerror(TITLE, f"reference builder unavailable: {exc}")
             return
-        open_builder(self.root, self.ref_folder, on_saved=self._reloaded)
+        if not self.ref_folder_chosen and not self.choose_ref_folder():
+            messagebox.showinfo(TITLE, "Choose a reference folder first; new reference "
+                                "sets are saved there.", parent=self.root)
+            return
+        open_builder(self.root, self.ref_folder,
+                     on_saved=lambda n: (self._reloaded(n), self.say(f"saved reference set '{n}'")))
 
     def _reloaded(self, name):
         self.sets = refmod.list_sets(self.ref_folder)
@@ -491,8 +574,12 @@ class App:
         names = [s.name for s in self.sets]
         if name in names:
             self.ref_combo.current(names.index(name))
+        elif names:
+            last = self.settings.get("last_reference")
+            self.ref_combo.current(names.index(last) if last in names else 0)
+        else:
+            self.ref_var.set("")
         self.update_ref_info()
-        self.say(f"saved reference set '{name}'")
 
     # ---------------- run ---------------- #
     def _f(self, key, default):
@@ -545,7 +632,7 @@ class App:
             shape_stability=self.stability_var.get())
 
         save_settings({**self.settings, "last_reference": s.name, "outdir": outdir,
-                       "ref_folder": self.ref_folder,
+                       **({"ref_folder": self.ref_folder} if self.ref_folder_chosen else {}),
                        **{k: v.get() for k, v in self.vars.items()}})
 
         self.run_btn.config(state="disabled")

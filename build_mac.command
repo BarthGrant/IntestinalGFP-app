@@ -35,4 +35,4 @@ rm -rf "$VENV"
 PYTHON="$PWD/$VENV/bin/python" bash build_mac.sh
 st=$?
 echo "exit status: $st"
-[ -d dist/IntestinalGFP ] && open dist/IntestinalGFP
+[ -d dist/IntestinalGFP.app ] && open -R dist/IntestinalGFP.app
