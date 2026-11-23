@@ -172,13 +172,59 @@ class ReferenceSet:
 # Library
 # --------------------------------------------------------------------------- #
 
-def default_folder() -> str:
-    """``references/`` next to the app, falling back to the user's home."""
+def bundled_folder() -> str:
+    """The read-only reference library shipped with the program.
+
+    Running from source this is ``references/`` beside ``app.py``.  In a frozen build
+    it is inside the program (``_internal/references`` in a Windows folder build,
+    ``Contents/Resources/references`` in a Mac .app).  Never save into it: writing
+    inside a Mac .app invalidates its code signature.
+    """
+    import sys
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    cand = os.path.join(here, "references")
-    if os.path.isdir(cand) or os.access(here, os.W_OK):
-        return cand
-    return os.path.join(os.path.expanduser("~"), ".intestinal_gfp", "references")
+    cands = [os.path.join(here, "references")]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        cands.append(os.path.join(meipass, "references"))
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        cands.append(os.path.join(exe_dir, "..", "Resources", "references"))
+        cands.append(os.path.join(exe_dir, "_internal", "references"))
+    for c in cands:
+        if os.path.isdir(c):
+            return os.path.normpath(c)
+    return os.path.normpath(cands[0])
+
+
+def is_inside_program(folder: str) -> bool:
+    """True if ``folder`` is part of the program itself rather than a user folder."""
+    f = os.path.realpath(folder)
+    b = os.path.realpath(bundled_folder())
+    return (f == b or f.startswith(b + os.sep) or ".app" + os.sep + "Contents" in f
+            or os.sep + "_internal" + os.sep in f + os.sep)
+
+
+def default_folder() -> str:
+    """Folder to read reference sets from when none has been chosen: the bundled one."""
+    return bundled_folder()
+
+
+def seed_folder(folder: str) -> list:
+    """Copy the bundled reference sets into ``folder`` without overwriting any.
+
+    Returns the file names copied.
+    """
+    import shutil
+    os.makedirs(folder, exist_ok=True)
+    src = bundled_folder()
+    copied = []
+    if os.path.realpath(src) == os.path.realpath(folder) or not os.path.isdir(src):
+        return copied
+    for fn in sorted(os.listdir(src)):
+        if fn.lower().endswith(".json") and not os.path.exists(os.path.join(folder, fn)):
+            shutil.copy2(os.path.join(src, fn), os.path.join(folder, fn))
+            copied.append(fn)
+    return copied
 
 
 def list_sets(folder: "str | None" = None) -> list:
