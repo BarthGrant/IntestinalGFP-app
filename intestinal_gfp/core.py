@@ -287,19 +287,19 @@ def despike(img: np.ndarray, raw_total: "np.ndarray | None" = None,
 # Intestine ROI
 # --------------------------------------------------------------------------- #
 
-def intestine_mask(autofluor: np.ndarray, pixel_size_nm: float,
-                   smooth_um: float = 2.0, close_um: float = 1.0,
-                   dilate_um: float = 1.2, min_area_um2: float = 40.0,
-                   keep_largest: bool = False):
-    """Segment the intestine from the unmixed autofluorescence component.
-
-    Gut-granule autofluorescence is intestine-specific, so the autofluorescence
-    component is itself an intestine marker.  Returns (mask, smoothed, threshold).
-    """
+def intestine_smooth(autofluor: np.ndarray, pixel_size_nm: float,
+                     smooth_um: float = 2.0) -> np.ndarray:
+    """The smoothed autofluorescence image the intestine threshold is applied to."""
     px_um = pixel_size_nm / 1000.0
-    sm = ndi.gaussian_filter(autofluor, max(smooth_um / px_um, 0.5))
-    thr = threshold_otsu(sm)
-    m = sm > thr
+    return ndi.gaussian_filter(autofluor, max(smooth_um / px_um, 0.5))
+
+
+def intestine_mask_at(smoothed: np.ndarray, threshold: float, pixel_size_nm: float,
+                      close_um: float = 1.0, dilate_um: float = 1.2,
+                      min_area_um2: float = 40.0, keep_largest: bool = False) -> np.ndarray:
+    """Intestine mask from a smoothed autofluorescence image and a given threshold."""
+    px_um = pixel_size_nm / 1000.0
+    m = smoothed > threshold
     m = closing(m, disk(max(int(round(close_um / px_um)), 1)))
     m = ndi.binary_fill_holes(m)
     m = remove_small(m, int(min_area_um2 / (px_um ** 2)))
@@ -309,24 +309,50 @@ def intestine_mask(autofluor: np.ndarray, pixel_size_nm: float,
             sizes = ndi.sum(m, lbl, range(1, n + 1))
             m = lbl == (int(np.argmax(sizes)) + 1)
     m = dilation(m, disk(max(int(round(dilate_um / px_um)), 1)))
-    return m.astype(bool), sm, float(thr)
+    return m.astype(bool)
+
+
+def intestine_mask(autofluor: np.ndarray, pixel_size_nm: float,
+                   smooth_um: float = 2.0, close_um: float = 1.0,
+                   dilate_um: float = 1.2, min_area_um2: float = 40.0,
+                   keep_largest: bool = False, threshold: "float | None" = None):
+    """Segment the intestine from the unmixed autofluorescence component.
+
+    Gut-granule autofluorescence is intestine-specific, so the autofluorescence
+    component is itself an intestine marker.  The threshold is Otsu's on the smoothed
+    image unless one is given (set by hand).  Returns (mask, smoothed, threshold).
+    """
+    sm = intestine_smooth(autofluor, pixel_size_nm, smooth_um)
+    thr = float(threshold_otsu(sm)) if threshold is None else float(threshold)
+    m = intestine_mask_at(sm, thr, pixel_size_nm, close_um, dilate_um, min_area_um2,
+                          keep_largest)
+    return m, sm, thr
 
 
 # --------------------------------------------------------------------------- #
 # Puncta
 # --------------------------------------------------------------------------- #
 
+def roi_robust_stats(gfp: np.ndarray, mask: np.ndarray):
+    """Median and robust SD (1.4826 x MAD) of GFP inside the ROI."""
+    vals = gfp[mask]
+    if vals.size == 0:
+        return float("nan"), float("nan")
+    med = float(np.median(vals))
+    return med, float(np.median(np.abs(vals - med)) * 1.4826)
+
+
 def segment_puncta(gfp: np.ndarray, mask: np.ndarray, pixel_size_nm: float,
                    k_sigma: float = 2.5, min_area_um2: float = 0.078,
-                   smooth_px: float = 1.0):
-    """Detect puncta inside the ROI at median + k * robust sigma of ROI pixels."""
+                   smooth_px: float = 1.0, threshold: "float | None" = None):
+    """Detect puncta inside the ROI at median + k * robust sigma of ROI pixels,
+    or at a given threshold (set by hand)."""
     px_um = pixel_size_nm / 1000.0
     vals = gfp[mask]
     if vals.size == 0:
         return np.zeros(gfp.shape, np.int32), 0.0
-    med = float(np.median(vals))
-    sig = float(np.median(np.abs(vals - med)) * 1.4826)
-    thr = med + k_sigma * sig
+    med, sig = roi_robust_stats(gfp, mask)
+    thr = med + k_sigma * sig if threshold is None else float(threshold)
     sm = ndi.gaussian_filter(gfp, smooth_px) if smooth_px else gfp
     fg = (sm > thr) & mask
     min_px = max(int(min_area_um2 / (px_um ** 2)), 1)
