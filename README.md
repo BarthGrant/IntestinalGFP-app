@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.1.0
+Version 1.2.0
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against
@@ -41,6 +41,7 @@ Useful flags:
 | `--strict-settings-match` | refuse any image whose acquisition differs from the reference set |
 | `--shape-stability` | also report how threshold-sensitive each shape factor is (slow) |
 | `--puncta-k-sigma`, `--roi-*` | analysis parameters, all recorded in `run_settings.txt` |
+| `--thresholds FILE` | re-use the thresholds recorded in an earlier run's `thresholds.csv` |
 
 ---
 
@@ -91,6 +92,48 @@ between them before anything is saved, and you name the set yourself.
 
 ---
 
+## Setting thresholds by hand
+
+Two thresholds decide what is measured in each image:
+
+1. **Intestine outline** - applied to the smoothed autofluorescence image (gut granules
+   mark the intestine). Automatic: Otsu's threshold.
+2. **Puncta** - applied to the GFP image inside that outline. Automatic: median + k x
+   robust SD of the GFP in the outline (k = 2.5 by default).
+
+Tick **Set thresholds by hand** before *Run analysis* and a review window opens for each
+image once it is unmixed. The left panel shows the intestine outline (yellow, dotted) on
+the autofluorescence image; the right panel shows the puncta found (magenta) inside it on
+the GFP image. Each starts at its automatic value. Move a slider, or type a value, and the
+outlines redraw; zoom with the magnifier (the panels move together). Below each slider
+the window reports the outline's area and the puncta cutoff as SD above the median, with
+the automatic value for comparison. Until you move the puncta slider it stays automatic,
+recalculated for whatever outline you set.
+
+* **Accept** (or Return) measures the image at these thresholds.
+* **Skip this image** leaves it out (listed as skipped in the log and run settings).
+* **Automatic for this and all remaining images** stops reviewing.
+* **Stop run** ends the run; images already accepted are written out.
+
+The shape factors use the same puncta cutoff, and the stability scan is centred on it.
+
+Every run writes **thresholds.csv**: for each image, the intestine and puncta thresholds
+used, how they were set (`auto`, `by hand`, `earlier run`), the automatic values beside
+them, and the puncta cutoff as k. The same table is in `run_settings.txt`, and
+`per_animal.csv` carries `threshold_mode`, `roi_threshold_auto`,
+`puncta_threshold_auto` and `puncta_k_sigma_effective`.
+
+**Repeating a run exactly.** *Re-use thresholds...* (or `--thresholds thresholds.csv` on
+the command line) applies the thresholds recorded in an earlier run, so hand-set results
+can be reproduced - for example after changing an unrelated setting, or by a reviewer.
+Images not in that file are reviewed (if *Set thresholds by hand* is ticked) or
+thresholded automatically.
+
+Thresholds are in the image's own units (unmixed detector counts), so a value set on one
+image only means the same thing on another imaged identically. Setting thresholds by hand
+adds a judgement to every image: decide the rule you are applying before you start, and
+review the genotypes blind where you can.
+
 ## Outputs
 
 | file | contents |
@@ -99,7 +142,8 @@ between them before anything is saved, and you name the set yourself.
 | `per_object.csv` | one row per detected punctum |
 | `images/*_unmixed_GFP.tif` etc. | unmixed GFP, autofluorescence and residual images, 32-bit, with pixel size written into the TIFF |
 | `images/*_QC.png` | GFP with the intestine outline, the autofluorescence image, and the residual image |
-| `run_settings.txt` | version, reference set and its angle/date/sources/acquisition, every parameter, per-condition residual medians, every file analysed, and every accepted settings mismatch |
+| `thresholds.csv` | the intestine and puncta thresholds used for each image, how each was set, and the automatic values beside them |
+| `run_settings.txt` | version, reference set and its angle/date/sources/acquisition, every parameter, per-condition residual medians, every file analysed, the thresholds used per image, and every accepted settings mismatch |
 
 ### Reading the numbers
 
@@ -178,10 +222,11 @@ intestinal_gfp/
     pipeline.py             per-image analysis, TIF and QC output, run_settings
     batch.py                batch runner, condition grouping
     shape.py                shape factors and their stability scan
+    review.py               per-image threshold review window
     refbuilder.py           'Build reference set' window, FIJI ROI import
 references/                 reference sets (JSON)
 intestinal_gfp.spec         PyInstaller one-folder spec
 build_mac.command           double-click Mac build launcher
 build_mac.sh                macOS build with interpreter checks
-.github/workflows/          versioned Windows build with in-binary self-test
+.github/workflows/          versioned Mac and Windows builds with in-binary self-test
 ```

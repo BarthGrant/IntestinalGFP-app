@@ -25,7 +25,7 @@ else:
 from intestinal_gfp import __version__
 from intestinal_gfp import references as refmod
 from intestinal_gfp.pipeline import Params
-from intestinal_gfp.batch import run_batch, group_by_prefix, group_by_folder
+from intestinal_gfp.batch import run_batch, group_by_prefix, group_by_folder, RunStopped
 
 TITLE = f"{APP_NAME} v{__version__}"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".intestinal_gfp_settings.json")
@@ -103,7 +103,8 @@ def run_selftest() -> int:
             "skimage.segmentation", "skimage.draw", "czifile", "tifffile",
             "matplotlib", "matplotlib.backends.backend_agg",
             "intestinal_gfp.core", "intestinal_gfp.references",
-            "intestinal_gfp.pipeline", "intestinal_gfp.batch", "intestinal_gfp.shape"]
+            "intestinal_gfp.pipeline", "intestinal_gfp.batch", "intestinal_gfp.shape",
+            "intestinal_gfp.review"]
     for m in mods:
         try:
             __import__(m)
@@ -111,7 +112,8 @@ def run_selftest() -> int:
             failures.append(f"import {m}: {exc}")
     try:
         __import__("tkinter")
-        print("  tkinter               available")
+        __import__("matplotlib.backends.backend_tkagg")
+        print("  tkinter               available (with the Tk drawing canvas)")
     except Exception as exc:
         print(f"  tkinter               NOT available ({exc}) — GUI will not start, "
               f"--cli still works")
@@ -168,6 +170,18 @@ def run_selftest() -> int:
         print(f"  puncta detection      {lbl.max()} object(s) found (3 planted)")
         print(f"  shape factors         {len([k for k, v in sf.items() if v == v])} of "
               f"{len(sf)} finite")
+        # thresholds set by hand: the automatic value given explicitly must reproduce
+        # the automatic result, and a higher puncta cutoff must find no more objects
+        roi_auto, _, thr_auto = intestine_mask(af, 99.0)
+        roi_hand, _, _ = intestine_mask(af, 99.0, threshold=thr_auto)
+        lbl_hi, _ = segment_puncta(gfp, roi, 99.0, min_area_um2=0.02, threshold=90.0)
+        same = bool((roi_auto == roi_hand).all())
+        print(f"  manual thresholds     explicit = automatic: {same}; "
+              f"cutoff above the puncta finds {lbl_hi.max()}")
+        if not same:
+            failures.append("an explicit intestine threshold did not reproduce the automatic one")
+        if lbl_hi.max() != 0:
+            failures.append("a puncta threshold above every punctum still found objects")
         if not roi.any():
             failures.append("intestine_mask found no region in a synthetic image")
         if lbl.max() == 0:
@@ -218,6 +232,10 @@ def main_cli(argv=None) -> int:
     ap.add_argument("--shape-stability", action="store_true")
     ap.add_argument("--no-tifs", action="store_true")
     ap.add_argument("--no-qc", action="store_true")
+    ap.add_argument("--thresholds", default=None, metavar="CSV",
+                    help="re-use the intestine and puncta thresholds recorded in an earlier "
+                         "run's thresholds.csv (e.g. ones set by hand); images not listed "
+                         "there are thresholded automatically")
     a = ap.parse_args(argv)
 
     if a.selftest:
@@ -281,7 +299,15 @@ def main_cli(argv=None) -> int:
         angle_warn_deg=a.angle_warn_deg, stale_days=a.stale_days,
         strict_settings_match=a.strict_settings_match,
         shape_factors=not a.no_shape_factors, shape_stability=a.shape_stability,
-        save_tifs=not a.no_tifs, save_qc=not a.no_qc)
+        save_tifs=not a.no_tifs, save_qc=not a.no_qc,
+        thresholds_file=os.path.abspath(a.thresholds) if a.thresholds else "")
+    recorded = {}
+    if a.thresholds:
+        from intestinal_gfp.batch import read_thresholds
+        recorded = read_thresholds(a.thresholds)
+        missing = [os.path.basename(f) for f in files if os.path.basename(f) not in recorded]
+        print(f"thresholds    : {len(recorded)} image(s) from {a.thresholds}"
+              + (f"; {len(missing)} not listed, thresholded automatically" if missing else ""))
 
     print(f"{TITLE}")
     print(f"reference set : {refset.label()}  (condition number {refset.condition_number:.2f})")
@@ -293,7 +319,8 @@ def main_cli(argv=None) -> int:
             print(f"  [{i+1}/{n}] {name}", flush=True)
 
     res = run_batch(files, refset, params, a.output, conditions=conds,
-                    progress=prog, on_warning=lambda m: print(f"  WARNING: {m}", flush=True))
+                    progress=prog, on_warning=lambda m: print(f"  WARNING: {m}", flush=True),
+                    thresholds=recorded)
 
     print(f"\nanalysed {len(res['rows'])} images, skipped {len(res['skipped'])}")
     print("median residual fraction inside ROI:")
@@ -408,6 +435,19 @@ class App:
                         variable=self.strict_var).pack(side="left")
         ttk.Checkbutton(opts, text="ROI: largest region only",
                         variable=self.largest_var).pack(side="left", padx=8)
+
+        r += 1
+        thr_row = ttk.Frame(frm)
+        thr_row.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        self.manual_var = tk.BooleanVar(value=bool(self.settings.get("manual_thresholds", False)))
+        ttk.Checkbutton(thr_row, text="Set thresholds by hand (review the intestine outline "
+                        "and puncta for each image before it is measured)",
+                        variable=self.manual_var).pack(side="left")
+        self.recorded_path = ""
+        ttk.Button(thr_row, text="Re-use thresholds...",
+                   command=self.choose_recorded).pack(side="left", padx=(12, 4))
+        self.recorded_lbl = ttk.Label(thr_row, text="", foreground="#555")
+        self.recorded_lbl.pack(side="left")
 
         r += 1
         ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
@@ -593,6 +633,49 @@ class App:
         self.log.see("end")
         self.root.update_idletasks()
 
+    def choose_recorded(self):
+        """Pick a thresholds.csv from an earlier run to apply its thresholds again."""
+        from tkinter import filedialog, messagebox
+        from intestinal_gfp.batch import read_thresholds
+        if self.recorded_path:
+            if messagebox.askyesno(TITLE, "Stop re-using the thresholds from\n"
+                                   f"{self.recorded_path}?", parent=self.root):
+                self.recorded_path = ""
+                self.recorded_lbl.config(text="")
+            return
+        p = filedialog.askopenfilename(title="Choose thresholds.csv from an earlier run",
+                                       filetypes=[("thresholds.csv", "*.csv")],
+                                       parent=self.root)
+        if not p:
+            return
+        try:
+            n = len(read_thresholds(p))
+        except Exception as exc:
+            messagebox.showerror(TITLE, f"Could not read {p}: {exc}", parent=self.root)
+            return
+        self.recorded_path = p
+        self.recorded_lbl.config(text=f"{n} image(s) from {os.path.basename(os.path.dirname(p))}/"
+                                      f"{os.path.basename(p)} (click again to stop)")
+
+    def _review_from_worker(self, prep, index, total):
+        """Called on the analysis thread: show the review window on the main thread and
+        wait for the user's decision."""
+        from intestinal_gfp.review import ThresholdReview
+        ev = threading.Event()
+        box = {}
+
+        def show():
+            try:
+                ThresholdReview(self.root, prep, self._run_params, index, total,
+                                done=lambda d: (box.update(d), ev.set()))
+            except Exception:
+                self.say("ERROR opening the threshold review:\n" + traceback.format_exc())
+                box.update(action="stop")
+                ev.set()
+        self.root.after(0, show)
+        ev.wait()
+        return box
+
     def run(self):
         from tkinter import messagebox
         s = self.current_set()
@@ -629,10 +712,23 @@ class App:
             stale_days=int(self._f("stale_days", 90)),
             strict_settings_match=self.strict_var.get(),
             shape_factors=self.shape_var.get(),
-            shape_stability=self.stability_var.get())
+            shape_stability=self.stability_var.get(),
+            manual_thresholds=self.manual_var.get(),
+            thresholds_file=self.recorded_path)
+        self._run_params = params
+        recorded = {}
+        if self.recorded_path:
+            from intestinal_gfp.batch import read_thresholds
+            recorded = read_thresholds(self.recorded_path)
+            self.say(f"re-using thresholds for {len(recorded)} image(s) from {self.recorded_path}")
+        if params.manual_thresholds:
+            self.say("thresholds by hand: a review window opens for each image after it is "
+                     "unmixed" + (" (images with re-used thresholds are not reviewed)"
+                                  if recorded else ""))
 
         save_settings({**self.settings, "last_reference": s.name, "outdir": outdir,
                        **({"ref_folder": self.ref_folder} if self.ref_folder_chosen else {}),
+                       "manual_thresholds": self.manual_var.get(),
                        **{k: v.get() for k, v in self.vars.items()}})
 
         self.run_btn.config(state="disabled")
@@ -642,14 +738,23 @@ class App:
             try:
                 res = run_batch(self.files, s, params, outdir, conditions=conds,
                                 progress=lambda i, n, nm: self._progress(i, n, nm),
-                                on_warning=lambda m: self.say("WARNING: " + m))
+                                on_warning=lambda m: self.say("WARNING: " + m),
+                                review=(self._review_from_worker
+                                        if params.manual_thresholds else None),
+                                thresholds=recorded)
                 self.say(f"\nanalysed {len(res['rows'])}, skipped {len(res['skipped'])}")
                 for k, v in res["residual_summary"].items():
                     self.say(f"  median residual, {k}: {v:.4f}")
                 flagged = [r["file"] for r in res["rows"] if r.get("residual_flag") == "HIGH"]
                 if flagged:
                     self.say("high residual (>1.5x batch median): " + ", ".join(flagged))
+                n_hand = sum(1 for t in res["thresholds"] if t["set"] != "auto")
+                if n_hand:
+                    self.say(f"thresholds set by hand or re-used for {n_hand} image(s); "
+                             f"all thresholds recorded in thresholds.csv")
                 self.say(f"wrote {os.path.join(outdir, 'per_animal.csv')}")
+            except RunStopped:
+                self.say("run stopped before any image was analysed; nothing written")
             except Exception:
                 self.say("ERROR:\n" + traceback.format_exc())
             finally:

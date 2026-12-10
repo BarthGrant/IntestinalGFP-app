@@ -21,7 +21,7 @@ a = Analysis(
     hiddenimports=[
         "intestinal_gfp", "intestinal_gfp.core", "intestinal_gfp.references",
         "intestinal_gfp.pipeline", "intestinal_gfp.batch", "intestinal_gfp.shape",
-        "intestinal_gfp.refbuilder",
+        "intestinal_gfp.refbuilder", "intestinal_gfp.review",
         # pulled in only through matplotlib's backend registry / tkinter
         "matplotlib.backends.backend_tkagg", "matplotlib.backends.backend_agg",
         # czifile reaches for these at import time
