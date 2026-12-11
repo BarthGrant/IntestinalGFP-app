@@ -13,7 +13,8 @@ import tifffile
 
 from . import __version__
 from .core import (read_metadata, read_spectral_stack, unmix, despike,
-                   intestine_mask, segment_puncta, measure_puncta, roi_robust_stats)
+                   intestine_mask, segment_puncta, measure_puncta, roi_robust_stats,
+                   subtract_background)
 from .references import ReferenceSet, ANGLE_WARN_DEG, STALE_DAYS
 from .shape import shape_factors, stability_scan
 
@@ -40,6 +41,8 @@ class Params:
     save_qc: bool = True
     manual_thresholds: bool = False   # thresholds set by hand, image by image
     thresholds_file: str = ""         # thresholds re-used from an earlier run
+    background_radius_um: float = 0.0  # >0: subtract background before segmenting
+    classifier_file: str = ""         # trained puncta classifier applied to every image
 
     def to_dict(self):
         return asdict(self)
@@ -75,11 +78,15 @@ def prepare_image(path: str, refset: ReferenceSet, params: Params,
         af_img, acq.pixel_size_nm, smooth_um=params.roi_smooth_um,
         close_um=params.roi_close_um, dilate_um=params.roi_dilate_um,
         min_area_um2=params.roi_min_area_um2, keep_largest=params.roi_keep_largest)
-    med, sig = roi_robust_stats(gfp_img, roi_auto)
+    # segmentation works on the background-subtracted GFP when that is switched on;
+    # intensities are always measured on the unmixed GFP itself
+    gfp_seg = subtract_background(gfp_img, params.background_radius_um, acq.pixel_size_nm)
+    med, sig = roi_robust_stats(gfp_seg, roi_auto)
     puncta_thr_auto = med + params.puncta_k_sigma * sig if roi_auto.any() else float("nan")
     sat = (int((stack >= (2 ** int(acq.bit_depth[0]) - 1)).any(axis=0).sum())
            if acq.bit_depth else -1)
-    return {"path": path, "acq": acq, "check": chk, "gfp": gfp_img, "autofluor": af_img,
+    return {"path": path, "acq": acq, "check": chk, "gfp": gfp_img, "gfp_seg": gfp_seg,
+            "autofluor": af_img,
             "residual": resid, "raw_max": float(raw_total.max()), "saturated_px": sat,
             "n_spikes": int(n_spikes), "roi_smoothed": roi_smoothed,
             "roi_auto": roi_auto, "roi_threshold_auto": float(roi_thr_auto),
@@ -89,7 +96,8 @@ def prepare_image(path: str, refset: ReferenceSet, params: Params,
 def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = None,
                  puncta_threshold: "float | None" = None, mode: "str | None" = None,
                  roi_mask: "np.ndarray | None" = None,
-                 puncta_upper: "float | None" = None) -> dict:
+                 puncta_upper: "float | None" = None, classifier=None,
+                 prob_cut: "float | None" = None) -> dict:
     """Segment and measure a prepared image.
 
     With no thresholds given this is the automatic analysis.  A threshold given here
@@ -99,11 +107,16 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
     ``roi_mask`` is an intestine outline drawn by hand; it replaces the thresholded
     outline (and ``roi_threshold``) entirely and is used exactly as drawn.
     ``puncta_upper`` is an upper intensity limit for puncta pixels (None = no limit).
+    ``classifier`` (a trained PunctaClassifier) replaces the puncta thresholds: puncta
+    are pixels whose predicted probability is at least ``prob_cut`` (default: the
+    classifier's own cutoff).
     """
     path, acq, chk = prep["path"], prep["acq"], prep["check"]
     gfp_img, af_img, resid = prep["gfp"], prep["autofluor"], prep["residual"]
+    gfp_seg = prep.get("gfp_seg", gfp_img)
     manual = (roi_threshold is not None or puncta_threshold is not None
-              or roi_mask is not None or puncta_upper is not None)
+              or roi_mask is not None or puncta_upper is not None
+              or classifier is not None)
     if roi_mask is not None:
         roi = np.asarray(roi_mask, bool)
         if roi.shape != gfp_img.shape:
@@ -122,7 +135,7 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
     outside = ~roi
     # the puncta threshold as a multiple of this ROI's robust SD; the shape factors use
     # the same cutoff, so a threshold set by hand applies to them too
-    med, sig = roi_robust_stats(gfp_img, roi)
+    med, sig = roi_robust_stats(gfp_seg, roi)
     if puncta_threshold is None:
         k_eff = params.puncta_k_sigma
         p_thr = med + k_eff * sig if roi.any() else None
@@ -131,10 +144,18 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
         k_eff = (p_thr - med) / sig if sig and sig > 0 else float("nan")
 
     px_um2 = (acq.pixel_size_nm / 1000.0) ** 2
-    lbl, puncta_thr = segment_puncta(
-        gfp_img, roi, acq.pixel_size_nm, k_sigma=params.puncta_k_sigma,
-        min_area_um2=params.puncta_min_area_um2, smooth_px=params.puncta_smooth_px,
-        threshold=p_thr, upper=puncta_upper)
+    if classifier is not None:
+        cut = classifier.cutoff if prob_cut is None else float(prob_cut)
+        lbl = classifier.segment(gfp_seg, roi, acq.pixel_size_nm, cut,
+                                 min_area_um2=params.puncta_min_area_um2,
+                                 smooth_px=params.puncta_smooth_px)
+        puncta_thr, puncta_upper, k_eff = float("nan"), None, float("nan")
+    else:
+        cut = float("nan")
+        lbl, puncta_thr = segment_puncta(
+            gfp_seg, roi, acq.pixel_size_nm, k_sigma=params.puncta_k_sigma,
+            min_area_um2=params.puncta_min_area_um2, smooth_px=params.puncta_smooth_px,
+            threshold=p_thr, upper=puncta_upper)
     pm = measure_puncta(lbl, gfp_img, acq.pixel_size_nm)
 
     gfp_in = gfp_img[roi]
@@ -173,6 +194,9 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
         "puncta_threshold_upper": (float(puncta_upper) if puncta_upper is not None
                                    else float("nan")),
         "threshold_mode": (mode or "manual") if manual else "auto",
+        "puncta_method": "classifier" if classifier is not None else "threshold",
+        "classifier_cutoff": cut,
+        "background_radius_um": float(params.background_radius_um),
         "outline_mode": "drawn" if roi_mask is not None else "threshold",
         "roi_threshold_auto": prep["roi_threshold_auto"],
         # automatic cutoff for the outline actually used (median + k*SD inside it)
@@ -189,15 +213,20 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
     }
 
     if params.shape_factors:
-        sf = shape_factors(gfp_img, roi, acq.pixel_size_nm,
+        sf = shape_factors(gfp_seg, roi, acq.pixel_size_nm,
                            k_sigma=k_eff if np.isfinite(k_eff) else params.puncta_k_sigma,
                            min_area_um2=params.puncta_min_area_um2,
-                           smooth_px=params.puncta_smooth_px)
+                           smooth_px=params.puncta_smooth_px,
+                           mask=(lbl > 0) if classifier is not None else None)
         row.update({f"shape_{k}": v for k, v in sf.items()})
-        if params.shape_stability:
+        if params.shape_stability and classifier is not None:
+            for m in ("tubule_length_per_area", "mean_branch_length_um",
+                      "junctions_per_um", "tubularity_index"):
+                row[f"shape_{m}_cv"] = float("nan")     # the scan varies a threshold
+        elif params.shape_stability:
             # scan around the cutoff actually used (the default scan is centred on 2.5)
             kc = k_eff if (puncta_threshold is not None and np.isfinite(k_eff)) else 2.5
-            ss = stability_scan(gfp_img, roi, acq.pixel_size_nm,
+            ss = stability_scan(gfp_seg, roi, acq.pixel_size_nm,
                                 k_values=tuple(max(kc + d, 0.1) for d in
                                                (-0.5, -0.25, 0.0, 0.25, 0.5, 1.0)),
                                 min_area_um2=params.puncta_min_area_um2,
@@ -323,10 +352,12 @@ def write_run_settings(path: str, refset: ReferenceSet, params: Params,
             fh.write(f"\nTHRESHOLDS ({n_hand} of {len(thresholds_used)} images not automatic, "
                      f"{n_drawn} with outlines drawn by hand (saved in rois/); "
                      f"also in thresholds.csv)\n")
-            fh.write(f"  {'file':28s}{'set':>13s}{'outline':>10s}{'intestine':>12s}{'(auto)':>10s}"
+            fh.write(f"  {'file':28s}{'set':>13s}{'outline':>10s}{'method':>11s}"
+                     f"{'intestine':>12s}{'(auto)':>10s}"
                      f"{'puncta':>10s}{'upper':>10s}{'(auto)':>10s}{'k':>7s}\n")
             for t in thresholds_used:
                 fh.write(f"  {t['file'][:27]:28s}{t['set']:>13s}{t['outline']:>10s}"
+                         f"{t.get('puncta_method', 'threshold'):>11s}"
                          f"{t['roi_threshold']:>12.4g}"
                          f"{t['roi_threshold_auto']:>10.4g}{t['puncta_threshold']:>10.4g}"
                          f"{t.get('puncta_threshold_upper', float('nan')):>10.4g}"

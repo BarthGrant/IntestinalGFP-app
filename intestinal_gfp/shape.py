@@ -118,10 +118,12 @@ def tubularity_index(mask: np.ndarray, pixel_size_nm: float,
 
 def shape_factors(gfp: np.ndarray, roi: np.ndarray, pixel_size_nm: float,
                   k_sigma: float = 2.5, min_area_um2: float = 0.078,
-                  smooth_px: float = 1.0) -> dict:
-    """Compute all four shape factors for one image."""
+                  smooth_px: float = 1.0, mask: "np.ndarray | None" = None) -> dict:
+    """Compute all four shape factors for one image.  ``mask`` (e.g. a classifier's
+    puncta mask) replaces the thresholded GFP structure mask when given."""
     px_um = pixel_size_nm / 1000.0
-    m = gfp_structure_mask(gfp, roi, pixel_size_nm, k_sigma, min_area_um2, smooth_px)
+    m = (np.asarray(mask, bool) & roi if mask is not None else
+         gfp_structure_mask(gfp, roi, pixel_size_nm, k_sigma, min_area_um2, smooth_px))
     roi_area_um2 = float(roi.sum() * px_um ** 2)
     if not m.any() or roi_area_um2 == 0:
         return dict(tubule_length_per_area=float("nan"), mean_branch_length_um=float("nan"),

@@ -65,6 +65,11 @@ def read_thresholds(path: str) -> dict:
                 "roi": num(row.get("roi_threshold")),
                 "puncta": num(row.get("puncta_threshold")),
                 "upper": num(row.get("puncta_threshold_upper")),
+                "method": (row.get("puncta_method") or "threshold").strip(),
+                "prob_cut": num(row.get("classifier_cutoff")),
+                "classifier": ((lambda c: c if os.path.isabs(c) else os.path.join(base, c))(
+                    row["classifier_file"].strip()) if (row.get("classifier_file") or "").strip()
+                    else None),
                 "mask": (m if os.path.isabs(m) else os.path.join(base, m)) if m else None}
     return out
 
@@ -90,7 +95,7 @@ def load_outline(path: str) -> np.ndarray:
 def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
               conditions: "dict | None" = None, progress=None, on_warning=None,
               per_object_csv: bool = True, review=None,
-              thresholds: "dict | None" = None) -> dict:
+              thresholds: "dict | None" = None, classifier=None) -> dict:
     """Analyse a list of CZI files and write all outputs into ``outdir``.
 
     ``review(prep, index, total)``, if given, is called for each image after unmixing
@@ -103,6 +108,12 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
     ``read_thresholds``) re-used from an earlier run; an image not listed there is
     reviewed, or analysed automatically.
     The thresholds used for every image are written to ``thresholds.csv``.
+    ``classifier`` (a trained PunctaClassifier) finds the puncta in every image that is
+    not reviewed or listed in ``thresholds``.  A review decision may instead carry
+    ``'method': 'classifier'`` with ``'classifier'`` and ``'prob_cut'``, or the action
+    ``'classifier_rest'`` (this and every later image: automatic region, that
+    classifier and cutoff).  Each classifier version used is saved under
+    ``classifiers/`` and named for each image in thresholds.csv.
 
     Returns ``{'rows', 'skipped', 'warnings', 'outputs', 'residual_summary', 'stopped'}``.
     """
@@ -112,6 +123,21 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
     rows, skipped, warns, outputs, per_obj, used = [], [], [], [], [], []
     stopped = False
     reviewing_off = False
+    rest_clf = None                    # (classifier, cutoff) for 'classifier_rest'
+    clf_saved = {}                     # (id, revision) -> relative path
+    clf_loaded = {}                    # path -> PunctaClassifier
+    clf_used = []                      # (relative path, summary)
+
+    def _clf_file(c):
+        key = (id(c), c.revision)
+        if key not in clf_saved:
+            d = os.path.join(outdir, "classifiers")
+            os.makedirs(d, exist_ok=True)
+            rel = os.path.join("classifiers", f"classifier_{len(clf_saved) + 1}.joblib")
+            c.save(os.path.join(outdir, rel))
+            clf_saved[key] = rel
+            clf_used.append((rel, c.summary()))
+        return clf_saved[key]
 
     def _warn(msg):
         warns.append(msg)
@@ -133,12 +159,28 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
             _warn(f"SKIPPED {name}: {exc}")
             continue
         roi_t = punc_t = upper = mask = None
+        use_clf, cut = None, None
         source = "auto"
         if name in thresholds:
             rec = thresholds[name]
             if not isinstance(rec, dict):            # (roi, puncta) tuples
                 rec = {"roi": rec[0], "puncta": rec[1], "mask": None}
             roi_t, punc_t, upper = rec.get("roi"), rec.get("puncta"), rec.get("upper")
+            if rec.get("method") == "classifier":
+                cp = rec.get("classifier")
+                try:
+                    if cp not in clf_loaded:
+                        from .classifier import PunctaClassifier
+                        clf_loaded[cp] = PunctaClassifier.load(cp)
+                        if clf_loaded[cp].retrained_on_load:
+                            _warn(f"classifier {cp} was retrained from its saved pixels when "
+                                  f"loaded ({clf_loaded[cp].retrained_on_load}); results can "
+                                  f"differ slightly from the original run")
+                    use_clf, cut = clf_loaded[cp], rec.get("prob_cut")
+                except Exception as exc:
+                    skipped.append((f, f"could not load its classifier: {exc}"))
+                    _warn(f"SKIPPED {name}: could not load its classifier {cp}: {exc}")
+                    continue
             if rec.get("mask"):
                 try:
                     mask = load_outline(rec["mask"])
@@ -148,7 +190,8 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                           f"{rec['mask']}: {exc}")
                     continue
             source = ("earlier run" if (roi_t is not None or punc_t is not None
-                                        or upper is not None or mask is not None)
+                                        or upper is not None or mask is not None
+                                        or use_clf is not None)
                       else "auto")
         elif review is not None and not reviewing_off:
             decision = review(prep, i, len(files))
@@ -162,16 +205,32 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                 continue
             if act == "auto_rest":
                 reviewing_off = True
+            elif act == "classifier_rest":
+                reviewing_off = True
+                rest_clf = (decision["classifier"], decision.get("prob_cut"))
+                use_clf, cut = rest_clf
+                roi_t, mask = decision.get("roi"), decision.get("mask")   # this image
+                source = "by hand"
             else:
                 roi_t, punc_t = decision.get("roi"), decision.get("puncta")
                 mask, upper = decision.get("mask"), decision.get("upper")
+                if decision.get("method") == "classifier":
+                    use_clf, cut = decision["classifier"], decision.get("prob_cut")
                 source = ("by hand" if (roi_t is not None or punc_t is not None
-                                        or upper is not None or mask is not None)
+                                        or upper is not None or mask is not None
+                                        or use_clf is not None)
                           else "auto")
+        elif rest_clf is not None:
+            use_clf, cut = rest_clf
+            source = "classifier"
+        elif classifier is not None:
+            use_clf, cut = classifier, None
+            source = "classifier"
         try:
             res = finish_image(prep, params, roi_t, punc_t,
                                mode="recorded" if source == "earlier run" else "manual",
-                               roi_mask=mask, puncta_upper=upper)
+                               roi_mask=mask, puncta_upper=upper,
+                               classifier=use_clf, prob_cut=cut)
         except Exception as exc:
             skipped.append((f, str(exc)))
             _warn(f"SKIPPED {name}: {exc}")
@@ -186,6 +245,9 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                          outline_mask=mask_rel, roi_threshold=r["roi_threshold"],
                          puncta_threshold=r["puncta_threshold"],
                          puncta_threshold_upper=r["puncta_threshold_upper"],
+                         puncta_method=r["puncta_method"],
+                         classifier_cutoff=r["classifier_cutoff"],
+                         classifier_file=(_clf_file(use_clf) if use_clf is not None else ""),
                          roi_threshold_auto=r["roi_threshold_auto"],
                          puncta_threshold_auto=r["puncta_threshold_auto"],
                          puncta_k_sigma_effective=r["puncta_k_sigma_effective"]))
@@ -249,6 +311,11 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                        [os.path.basename(f) for f in files],
                        {os.path.basename(k): v for k, v in conditions.items()},
                        warns, resid_summary, used)
+    if clf_used:
+        with open(os.path.join(outdir, "run_settings.txt"), "a") as fh:
+            fh.write(f"\nPUNCTA CLASSIFIERS ({len(clf_used)}; only load classifier files you trust)\n")
+            for rel, summ in clf_used:
+                fh.write(f"  {rel}: {summ}\n")
 
     return {"rows": rows, "skipped": skipped, "warnings": warns,
             "outputs": outputs, "residual_summary": resid_summary, "stopped": stopped,

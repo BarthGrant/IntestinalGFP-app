@@ -396,3 +396,20 @@ def measure_puncta(label_img: np.ndarray, intensity: np.ndarray,
                 mean_intensity=t["intensity_mean"],
                 integrated_intensity=t["intensity_mean"] * t["area"],
                 max_intensity=t["intensity_max"])
+
+
+def subtract_background(img: np.ndarray, radius_um: float, pixel_size_nm: float) -> np.ndarray:
+    """Remove slowly varying background, like a rolling-ball / top-hat filter.
+
+    The background is a grey-level opening with a square of side 2r+1 (r = radius in
+    pixels), smoothed with a Gaussian of r/2 so it carries no blocky edges, and is
+    subtracted; negative values are set to 0.  Structures narrower than about 2r are
+    kept; broad, uneven intestinal background is removed.  ``radius_um <= 0`` returns
+    the image unchanged.
+    """
+    if not radius_um or radius_um <= 0:
+        return img
+    r = max(int(round(radius_um * 1000.0 / pixel_size_nm)), 1)
+    bg = ndi.grey_opening(img, size=(2 * r + 1, 2 * r + 1))
+    bg = ndi.gaussian_filter(bg, r / 2.0)
+    return np.clip(img - bg, 0, None).astype(img.dtype, copy=False)
