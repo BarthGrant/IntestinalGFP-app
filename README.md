@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.2.0
+Version 1.3.0
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against
@@ -41,7 +41,7 @@ Useful flags:
 | `--strict-settings-match` | refuse any image whose acquisition differs from the reference set |
 | `--shape-stability` | also report how threshold-sensitive each shape factor is (slow) |
 | `--puncta-k-sigma`, `--roi-*` | analysis parameters, all recorded in `run_settings.txt` |
-| `--thresholds FILE` | re-use the thresholds recorded in an earlier run's `thresholds.csv` |
+| `--thresholds FILE` | re-use the thresholds and drawn regions recorded in an earlier run's `thresholds.csv` |
 
 ---
 
@@ -92,47 +92,73 @@ between them before anything is saved, and you name the set yourself.
 
 ---
 
-## Setting thresholds by hand
+## Setting the region and thresholds by hand
 
-Two thresholds decide what is measured in each image:
+Two choices decide what is measured in each image:
 
-1. **Intestine outline** - applied to the smoothed autofluorescence image (gut granules
-   mark the intestine). Automatic: Otsu's threshold.
-2. **Puncta** - applied to the GFP image inside that outline. Automatic: median + k x
-   robust SD of the GFP in the outline (k = 2.5 by default).
+1. **The region** (the intestine outline). Automatic: Otsu's threshold on the smoothed
+   autofluorescence image (gut granules mark the intestine).
+2. **The puncta threshold** - which GFP pixels inside the region count as labelled
+   structures. Automatic: median + k x robust SD of the GFP in the region (k = 2.5).
 
-Tick **Set thresholds by hand** before *Run analysis* and a review window opens for each
-image once it is unmixed. The left panel shows the intestine outline (yellow, dotted) on
-the autofluorescence image; the right panel shows the puncta found (magenta) inside it on
-the GFP image. Each starts at its automatic value. Move a slider, or type a value, and the
-outlines redraw; zoom with the magnifier (the panels move together). Below each slider
-the window reports the outline's area and the puncta cutoff as SD above the median, with
-the automatic value for comparison. Until you move the puncta slider it stays automatic,
-recalculated for whatever outline you set.
+Tick **Set region and thresholds by hand** before *Run analysis* and a review window opens
+for each image once it is unmixed: the smoothed autofluorescence on the left, the GFP
+image on the right, the region outlined in yellow (dotted) on both and the puncta found
+in magenta on the GFP image.
 
-* **Accept** (or Return) measures the image at these thresholds.
-* **Skip this image** leaves it out (listed as skipped in the log and run settings).
-* **Automatic for this and all remaining images** stops reviewing.
-* **Stop run** ends the run; images already accepted are written out.
+**1. Region** - choose one:
 
-The shape factors use the same puncta cutoff, and the stability scan is centred on it.
+* **Draw on GFP** - drag freehand on the GFP image. *Draw* outlines the region (a new
+  Draw replaces it); the pen then switches to *Add*, so further strokes add areas; *Erase*
+  cuts areas out (a hole, a gonad, an embryo). *Clear drawing* starts again. Turn the pen
+  *Off* to zoom and pan with the magnifier and hand (the panels move together), then pick
+  the pen again. *GFP display* makes the GFP image brighter or dimmer while you draw.
+* **Threshold autofluorescence** - move the region threshold slider (or type a value);
+  *Automatic (Otsu)* restores the automatic outline.
 
-Every run writes **thresholds.csv**: for each image, the intestine and puncta thresholds
-used, how they were set (`auto`, `by hand`, `earlier run`), the automatic values beside
-them, and the puncta cutoff as k. The same table is in `run_settings.txt`, and
-`per_animal.csv` carries `threshold_mode`, `roi_threshold_auto`,
-`puncta_threshold_auto` and `puncta_k_sigma_effective`.
+The next image opens with the same choice.
+
+**2. Lower and upper thresholds** - as in MetaMorph's inclusive threshold, GFP pixels
+inside the region whose (lightly smoothed) intensity lies between the two limits are
+selected, and highlighted in magenta (*Highlight selected pixels* turns the fill off,
+leaving outlines). Move a slider or type a value.
+
+* **Lower threshold** - starts automatic (median + k x SD of the GFP in the region you
+  set) and stays automatic until you move it; *Automatic (median + k x SD)* returns to
+  it. The window reports it as SD above the region's median.
+* **Upper threshold** - starts at the brightest pixel, i.e. no upper limit; *No upper
+  limit* returns it there. Pulled down, pixels brighter than it are left out (for
+  example saturated spots or leftover gut-granule signal). Bright puncta then lose
+  their cores and become rings, exactly as in MetaMorph.
+
+Without an upper limit, touching puncta are split (watershed) as in the automatic
+analysis. With one, each connected patch of selected pixels is one object, as
+MetaMorph counts them, and the count in the window is the final count. The shape
+factors use the lower threshold only.
+
+**3. Accept** (or Return) measures the image. *Skip this image* leaves it out; *Automatic
+for all remaining* stops reviewing; *Stop run* ends the run (images already accepted are
+written out). The shape factors use the same puncta cutoff and the stability scan is
+centred on it.
+
+**What is recorded.** Every run writes **thresholds.csv**: for each image, whether the
+region was drawn or thresholded, the thresholds used, how they were set (`auto`, `by hand`,
+`earlier run`) and the automatic values beside them. Drawn regions are saved as 8-bit
+masks in **rois/** (`<image>_outline.tif`, 255 inside, with the pixel size; they open in
+FIJI). The same table is in `run_settings.txt`; `per_animal.csv` carries `outline_mode`,
+`threshold_mode`, `roi_threshold_auto`, `puncta_threshold_auto` and
+`puncta_k_sigma_effective`.
 
 **Repeating a run exactly.** *Re-use thresholds...* (or `--thresholds thresholds.csv` on
-the command line) applies the thresholds recorded in an earlier run, so hand-set results
-can be reproduced - for example after changing an unrelated setting, or by a reviewer.
-Images not in that file are reviewed (if *Set thresholds by hand* is ticked) or
-thresholded automatically.
+the command line) applies an earlier run's thresholds and drawn regions again - after
+changing an unrelated setting, or for a reviewer. Keep `rois/` next to its
+`thresholds.csv`. Images not in that file are reviewed (if the box is ticked) or analysed
+automatically.
 
 Thresholds are in the image's own units (unmixed detector counts), so a value set on one
-image only means the same thing on another imaged identically. Setting thresholds by hand
-adds a judgement to every image: decide the rule you are applying before you start, and
-review the genotypes blind where you can.
+image only means the same thing on another imaged identically. Drawing regions and setting
+thresholds adds a judgement to every image: decide the rule before you start, and review
+the genotypes blind where you can.
 
 ## Outputs
 
@@ -142,7 +168,8 @@ review the genotypes blind where you can.
 | `per_object.csv` | one row per detected punctum |
 | `images/*_unmixed_GFP.tif` etc. | unmixed GFP, autofluorescence and residual images, 32-bit, with pixel size written into the TIFF |
 | `images/*_QC.png` | GFP with the intestine outline, the autofluorescence image, and the residual image |
-| `thresholds.csv` | the intestine and puncta thresholds used for each image, how each was set, and the automatic values beside them |
+| `thresholds.csv` | for each image: drawn or thresholded region, the thresholds used (lower and upper), how each was set, and the automatic values beside them |
+| `rois/*_outline.tif` | regions drawn by hand, as 8-bit masks |
 | `run_settings.txt` | version, reference set and its angle/date/sources/acquisition, every parameter, per-condition residual medians, every file analysed, the thresholds used per image, and every accepted settings mismatch |
 
 ### Reading the numbers
@@ -222,7 +249,7 @@ intestinal_gfp/
     pipeline.py             per-image analysis, TIF and QC output, run_settings
     batch.py                batch runner, condition grouping
     shape.py                shape factors and their stability scan
-    review.py               per-image threshold review window
+    review.py               per-image review window: draw the region, set thresholds
     refbuilder.py           'Build reference set' window, FIJI ROI import
 references/                 reference sets (JSON)
 intestinal_gfp.spec         PyInstaller one-folder spec

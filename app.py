@@ -180,6 +180,16 @@ def run_selftest() -> int:
               f"cutoff above the puncta finds {lbl_hi.max()}")
         if not same:
             failures.append("an explicit intestine threshold did not reproduce the automatic one")
+        # a region drawn by hand: a 40 x 60 px rectangle traced as a path
+        from intestinal_gfp.review import mask_from_path
+        drawn = mask_from_path([(20, 30), (79.9, 30), (79.9, 69.9), (20, 69.9)], (160, 160))
+        lbl_d, _ = segment_puncta(gfp, drawn, 99.0, min_area_um2=0.02)
+        print(f"  drawn region          {int(drawn.sum())} px (2400 expected), "
+              f"{lbl_d.max()} puncta inside (2 planted)")
+        if abs(int(drawn.sum()) - 2400) > 130:
+            failures.append(f"a drawn rectangle gave {int(drawn.sum())} px, expected ~2400")
+        if lbl_d.max() != 2:
+            failures.append("puncta detection inside a drawn region found the wrong count")
         if lbl_hi.max() != 0:
             failures.append("a puncta threshold above every punctum still found objects")
         if not roi.any():
@@ -440,8 +450,8 @@ class App:
         thr_row = ttk.Frame(frm)
         thr_row.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
         self.manual_var = tk.BooleanVar(value=bool(self.settings.get("manual_thresholds", False)))
-        ttk.Checkbutton(thr_row, text="Set thresholds by hand (review the intestine outline "
-                        "and puncta for each image before it is measured)",
+        ttk.Checkbutton(thr_row, text="Set region and thresholds by hand (draw or threshold "
+                        "the region, set the puncta cutoff, for each image)",
                         variable=self.manual_var).pack(side="left")
         self.recorded_path = ""
         ttk.Button(thr_row, text="Re-use thresholds...",
@@ -664,10 +674,19 @@ class App:
         ev = threading.Event()
         box = {}
 
+        def finished(d):
+            if d.get("mode"):                 # next image opens the same way
+                self._review_mode = d["mode"]
+                self.settings["review_mode"] = d["mode"]
+            box.update(d)
+            ev.set()
+
         def show():
             try:
                 ThresholdReview(self.root, prep, self._run_params, index, total,
-                                done=lambda d: (box.update(d), ev.set()))
+                                done=finished,
+                                start_mode=getattr(self, "_review_mode", None)
+                                or self.settings.get("review_mode", "threshold"))
             except Exception:
                 self.say("ERROR opening the threshold review:\n" + traceback.format_exc())
                 box.update(action="stop")
@@ -722,8 +741,8 @@ class App:
             recorded = read_thresholds(self.recorded_path)
             self.say(f"re-using thresholds for {len(recorded)} image(s) from {self.recorded_path}")
         if params.manual_thresholds:
-            self.say("thresholds by hand: a review window opens for each image after it is "
-                     "unmixed" + (" (images with re-used thresholds are not reviewed)"
+            self.say("region and thresholds by hand: a review window opens for each image "
+                     "after it is unmixed" + (" (images with re-used thresholds are not reviewed)"
                                   if recorded else ""))
 
         save_settings({**self.settings, "last_reference": s.name, "outdir": outdir,
