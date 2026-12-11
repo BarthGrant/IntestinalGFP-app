@@ -29,7 +29,13 @@ a = Analysis(
         # scipy/skimage lazy loads
         "scipy.optimize", "scipy.ndimage", "scipy.spatial.transform._rotation_groups",
         "skimage.filters", "skimage.morphology", "skimage.measure",
-        "skimage.segmentation", "skimage.draw",
+        "skimage.segmentation", "skimage.draw", "skimage.feature",
+        # the trainable puncta classifier (v1.4.0)
+        "intestinal_gfp.classifier", "sklearn", "sklearn.ensemble",
+        "sklearn.ensemble._forest", "sklearn.tree", "sklearn.tree._utils",
+        "sklearn.utils._typedefs", "sklearn.utils._heap", "sklearn.utils._sorting",
+        "sklearn.utils._vector_sentinel", "sklearn.neighbors._partition_nodes",
+        "joblib",
     ],
     hookspath=[],
     runtime_hooks=[],

@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.3.0
+Version 1.4.0
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against
@@ -41,7 +41,9 @@ Useful flags:
 | `--strict-settings-match` | refuse any image whose acquisition differs from the reference set |
 | `--shape-stability` | also report how threshold-sensitive each shape factor is (slow) |
 | `--puncta-k-sigma`, `--roi-*` | analysis parameters, all recorded in `run_settings.txt` |
-| `--thresholds FILE` | re-use the thresholds and drawn regions recorded in an earlier run's `thresholds.csv` |
+| `--thresholds FILE` | re-use the thresholds, drawn regions and classifiers recorded in an earlier run's `thresholds.csv` |
+| `--classifier FILE` | find the puncta in every image with a saved classifier (`classifiers/*.joblib`) |
+| `--background-radius-um R` | subtract background with this radius before segmenting (0 = off) |
 
 ---
 
@@ -92,7 +94,7 @@ between them before anything is saved, and you name the set yourself.
 
 ---
 
-## Setting the region and thresholds by hand
+## Setting the region and finding the puncta by hand
 
 Two choices decide what is measured in each image:
 
@@ -101,7 +103,7 @@ Two choices decide what is measured in each image:
 2. **The puncta threshold** - which GFP pixels inside the region count as labelled
    structures. Automatic: median + k x robust SD of the GFP in the region (k = 2.5).
 
-Tick **Set region and thresholds by hand** before *Run analysis* and a review window opens
+Tick **Review each image by hand** before *Run analysis* and a review window opens
 for each image once it is unmixed: the smoothed autofluorescence on the left, the GFP
 image on the right, the region outlined in yellow (dotted) on both and the puncta found
 in magenta on the GFP image.
@@ -118,7 +120,9 @@ in magenta on the GFP image.
 
 The next image opens with the same choice.
 
-**2. Lower and upper thresholds** - as in MetaMorph's inclusive threshold, GFP pixels
+**2. Puncta** - choose *Thresholds* (below) or *Classifier* (next section).
+
+**Thresholds** - as in MetaMorph's inclusive threshold, GFP pixels
 inside the region whose (lightly smoothed) intensity lies between the two limits are
 selected, and highlighted in magenta (*Highlight selected pixels* turns the fill off,
 leaving outlines). Move a slider or type a value.
@@ -160,6 +164,71 @@ image only means the same thing on another imaged identically. Drawing regions a
 thresholds adds a judgement to every image: decide the rule before you start, and review
 the genotypes blind where you can.
 
+## Finding puncta with a trained classifier
+
+Instead of thresholds, the puncta can be found by a pixel classifier that you train by
+example - the method of Fiji's Trainable Weka Segmentation and of ilastik, here built
+on scikit-image and scikit-learn. Every pixel is described by a set of filtered versions
+of the GFP image at several scales (smoothed intensity, edges, texture, from 0.5 to 8
+pixels), and a random forest (100 trees) learns from the pixels you paint which
+combinations mean "punctum". Because it uses shape and texture as well as brightness, it
+can keep dim puncta and reject bright haze that a single threshold cannot separate.
+
+In the review window choose **2. Puncta: Classifier (paint and train)**:
+
+1. **Paint** with *Puncta (green)* over a few GFP structures you want counted, including
+   dim ones, and with *Background (blue)* over things you do not: cytoplasmic haze,
+   the edge of the region, faint spots you would reject. Short strokes on 10-20 puncta
+   and a similar amount of background are usually enough. Zoom in first (pen *Off*,
+   magnifier) for small puncta; *brush* sets the stroke radius in pixels.
+2. Press **Train**. The puncta it finds are highlighted in magenta. *Show probability*
+   shows its confidence for every pixel.
+3. **Correct it**: paint over its mistakes (green on missed puncta, blue on false ones)
+   and press *Train* again. Each training adds to what it has learned.
+4. Set the **Probability cutoff** (default 0.50): higher counts only pixels it is surer
+   of. Then *Accept*.
+
+The classifier carries on to the next image, where it is applied straight away; you can
+paint more and retrain there, so it learns from several images. **Classifier for all
+remaining** analyses this image and every remaining one with the current classifier and
+cutoff (the remaining images get the automatic region) without reviewing them.
+
+**Train on both genotypes.** The classifier sees raw brightness (on one intensity scale
+fixed when it is first trained, so a 2-fold brighter punctum stays 2-fold brighter). If
+it learns only from wild-type images it may judge mutant puncta, which can be brighter or
+dimmer, by an unrepresentative standard. Paint a few images of each condition before
+applying it to the rest, and check it on images it was not trained on.
+
+**What is saved.** Every classifier version used is saved in `classifiers/`
+(`classifier_1.joblib`, ...) and `thresholds.csv` names the file and cutoff used for each
+image; `run_settings.txt` lists each classifier (training pixels, images, intensity
+scale). With classifier-found puncta the shape factors are computed from the classifier's
+puncta (the stability scan, which varies a threshold, is left blank).
+
+**Using a classifier again.** *Load classifier...* in the main window (or `--classifier
+FILE` on the command line) applies a saved classifier to every image of a new batch at
+its saved cutoff; with *Review each image by hand* ticked it is instead the starting
+classifier in the review window, where it can be refined (saved again as a new version).
+*Re-use thresholds...* reloads the classifier each image used. Only load classifier
+files you or a colleague made: like any Python "pickle" file, a classifier file can run
+code when opened. A saved random forest can only be read by the scikit-learn version
+that wrote it; the file also keeps the painted pixels, so if it was made by a different
+build (e.g. Mac vs Windows) the app retrains it from them with the same settings and
+seed, says so, and records it in `run_settings.txt` - results can then differ slightly.
+
+## Background subtraction
+
+**subtract background, radius (µm)** in Settings (`--background-radius-um`; 0 = off, the
+default) removes slowly varying background before segmentation, like a rolling-ball or
+top-hat filter: a grey-level opening with a square of side 2r + 1 pixels, smoothed with
+a Gaussian of r/2, is subtracted. Structures narrower than about twice the radius are
+kept; broad, uneven intestinal background is removed, so one threshold (or classifier)
+fits the whole intestine. Try a radius somewhat larger than the largest punctum, e.g.
+1-2 µm. It changes only how puncta are found: the thresholds, the classifier and the
+review window all work on the subtracted image, but every intensity
+(`gfp_mean_in`, puncta intensities, punctate fraction) is measured on the unsubtracted
+unmixed GFP. The radius is recorded in `per_animal.csv` (`background_radius_um`).
+
 ## Outputs
 
 | file | contents |
@@ -170,6 +239,7 @@ the genotypes blind where you can.
 | `images/*_QC.png` | GFP with the intestine outline, the autofluorescence image, and the residual image |
 | `thresholds.csv` | for each image: drawn or thresholded region, the thresholds used (lower and upper), how each was set, and the automatic values beside them |
 | `rois/*_outline.tif` | regions drawn by hand, as 8-bit masks |
+| `classifiers/*.joblib` | each puncta classifier version used, with its training pixels |
 | `run_settings.txt` | version, reference set and its angle/date/sources/acquisition, every parameter, per-condition residual medians, every file analysed, the thresholds used per image, and every accepted settings mismatch |
 
 ### Reading the numbers
@@ -249,7 +319,8 @@ intestinal_gfp/
     pipeline.py             per-image analysis, TIF and QC output, run_settings
     batch.py                batch runner, condition grouping
     shape.py                shape factors and their stability scan
-    review.py               per-image review window: draw the region, set thresholds
+    review.py               per-image review window: region, thresholds or classifier
+    classifier.py           trainable random-forest puncta classifier
     refbuilder.py           'Build reference set' window, FIJI ROI import
 references/                 reference sets (JSON)
 intestinal_gfp.spec         PyInstaller one-folder spec

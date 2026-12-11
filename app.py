@@ -104,7 +104,8 @@ def run_selftest() -> int:
             "matplotlib", "matplotlib.backends.backend_agg",
             "intestinal_gfp.core", "intestinal_gfp.references",
             "intestinal_gfp.pipeline", "intestinal_gfp.batch", "intestinal_gfp.shape",
-            "intestinal_gfp.review"]
+            "intestinal_gfp.review", "intestinal_gfp.classifier",
+            "sklearn", "sklearn.ensemble", "joblib"]
     for m in mods:
         try:
             __import__(m)
@@ -198,6 +199,34 @@ def run_selftest() -> int:
             failures.append("segment_puncta found no objects in a synthetic image")
         _, n = despike(gfp)
         print(f"  despike               ran ({n} px replaced)")
+        # background subtraction keeps the puncta and removes a smooth ramp
+        from intestinal_gfp.core import subtract_background
+        ramp = (gfp + np.linspace(0, 120, 160, dtype=np.float32)[None, :]
+                + np.random.default_rng(1).normal(0, 2, gfp.shape).astype(np.float32))
+        flat = subtract_background(ramp, 1.0, 99.0)
+        lbl_b, _ = segment_puncta(flat, roi, 99.0, min_area_um2=0.02)
+        print(f"  background subtract   {lbl_b.max()} puncta on a steep ramp (3 planted)")
+        if lbl_b.max() != 3:
+            failures.append("background subtraction lost or added puncta on a ramp")
+        # the trainable classifier: paint two puncta and some background, train, find all 3
+        try:
+            from intestinal_gfp.classifier import PunctaClassifier
+            noisy = gfp + rng.normal(0, 2, gfp.shape).astype(np.float32)
+            strokes = np.zeros(gfp.shape, np.uint8)
+            strokes[49:52, 49:52] = 2
+            strokes[59:62, 69:72] = 2
+            strokes[90:95, 30:100] = 1
+            strokes[30:35, 80:110] = 1
+            clf = PunctaClassifier(PunctaClassifier.scale_for(noisy, roi))
+            clf.add_strokes(noisy, strokes, "selftest")
+            clf.train()
+            lbl_c = clf.segment(noisy, roi, 99.0, min_area_um2=0.02)
+            print(f"  puncta classifier     trained; {lbl_c.max()} puncta found (3 planted, "
+                  f"2 painted)")
+            if lbl_c.max() != 3:
+                failures.append(f"the trained classifier found {lbl_c.max()} puncta, expected 3")
+        except Exception as exc:
+            failures.append(f"puncta classifier: {exc}")
 
     if failures:
         print("\nFAILED:")
@@ -246,6 +275,12 @@ def main_cli(argv=None) -> int:
                     help="re-use the intestine and puncta thresholds recorded in an earlier "
                          "run's thresholds.csv (e.g. ones set by hand); images not listed "
                          "there are thresholded automatically")
+    ap.add_argument("--background-radius-um", type=float, default=0.0,
+                    help="subtract background (rolling/top-hat, this radius) before "
+                         "segmenting; 0 = off")
+    ap.add_argument("--classifier", default=None, metavar="JOBLIB",
+                    help="find puncta in every image with a classifier saved by an earlier "
+                         "run (classifiers/*.joblib); only use files you trust")
     a = ap.parse_args(argv)
 
     if a.selftest:
@@ -310,7 +345,14 @@ def main_cli(argv=None) -> int:
         strict_settings_match=a.strict_settings_match,
         shape_factors=not a.no_shape_factors, shape_stability=a.shape_stability,
         save_tifs=not a.no_tifs, save_qc=not a.no_qc,
-        thresholds_file=os.path.abspath(a.thresholds) if a.thresholds else "")
+        thresholds_file=os.path.abspath(a.thresholds) if a.thresholds else "",
+        background_radius_um=max(a.background_radius_um, 0.0),
+        classifier_file=os.path.abspath(a.classifier) if a.classifier else "")
+    classifier = None
+    if a.classifier:
+        from intestinal_gfp.classifier import PunctaClassifier
+        classifier = PunctaClassifier.load(a.classifier)
+        print(f"classifier    : {classifier.summary()}")
     recorded = {}
     if a.thresholds:
         from intestinal_gfp.batch import read_thresholds
@@ -330,7 +372,7 @@ def main_cli(argv=None) -> int:
 
     res = run_batch(files, refset, params, a.output, conditions=conds,
                     progress=prog, on_warning=lambda m: print(f"  WARNING: {m}", flush=True),
-                    thresholds=recorded)
+                    thresholds=recorded, classifier=classifier)
 
     print(f"\nanalysed {len(res['rows'])} images, skipped {len(res['skipped'])}")
     print("median residual fraction inside ROI:")
@@ -425,7 +467,8 @@ class App:
                   ("roi_dilate_um", "ROI dilation (µm)", 1.2),
                   ("roi_min_area_um2", "ROI min area (µm²)", 40.0),
                   ("angle_warn_deg", "warn if angle below (°)", 38.0),
-                  ("stale_days", "warn if reference older than (days)", 90)]
+                  ("stale_days", "warn if reference older than (days)", 90),
+                  ("background_radius_um", "subtract background, radius (µm; 0 = off)", 0.0)]
         for i, (key, lab, default) in enumerate(fields):
             ttk.Label(grid, text=lab).grid(row=i // 2, column=(i % 2) * 2, sticky="w", padx=4, pady=2)
             v = tk.StringVar(value=str(self.settings.get(key, default)))
@@ -450,14 +493,24 @@ class App:
         thr_row = ttk.Frame(frm)
         thr_row.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
         self.manual_var = tk.BooleanVar(value=bool(self.settings.get("manual_thresholds", False)))
-        ttk.Checkbutton(thr_row, text="Set region and thresholds by hand (draw or threshold "
-                        "the region, set the puncta cutoff, for each image)",
+        ttk.Checkbutton(thr_row, text="Review each image by hand (draw or threshold the "
+                        "region; find puncta with thresholds or a trained classifier)",
                         variable=self.manual_var).pack(side="left")
         self.recorded_path = ""
         ttk.Button(thr_row, text="Re-use thresholds...",
                    command=self.choose_recorded).pack(side="left", padx=(12, 4))
         self.recorded_lbl = ttk.Label(thr_row, text="", foreground="#555")
         self.recorded_lbl.pack(side="left")
+        r += 1
+        clf_row = ttk.Frame(frm)
+        clf_row.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        self.classifier_path = ""
+        self.classifier = None
+        ttk.Button(clf_row, text="Load classifier...",
+                   command=self.choose_classifier).pack(side="left")
+        self.classifier_lbl = ttk.Label(clf_row, text="no saved puncta classifier loaded "
+                                        "(train one in the review window)", foreground="#555")
+        self.classifier_lbl.pack(side="left", padx=6)
 
         r += 1
         ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
@@ -667,6 +720,37 @@ class App:
         self.recorded_lbl.config(text=f"{n} image(s) from {os.path.basename(os.path.dirname(p))}/"
                                       f"{os.path.basename(p)} (click again to stop)")
 
+    def choose_classifier(self):
+        """Load a puncta classifier saved by an earlier run (classifiers/*.joblib)."""
+        from tkinter import filedialog, messagebox
+        from intestinal_gfp.classifier import PunctaClassifier
+        if self.classifier_path:
+            if messagebox.askyesno(TITLE, "Stop using the classifier\n"
+                                   f"{self.classifier_path}?", parent=self.root):
+                self.classifier_path, self.classifier = "", None
+                self.classifier_lbl.config(text="no saved puncta classifier loaded "
+                                                "(train one in the review window)")
+            return
+        p = filedialog.askopenfilename(
+            title="Choose a puncta classifier (only files you or a colleague made)",
+            filetypes=[("puncta classifier", "*.joblib")], parent=self.root)
+        if not p:
+            return
+        try:
+            c = PunctaClassifier.load(p)
+        except Exception as exc:
+            messagebox.showerror(TITLE, f"Could not load {p}: {exc}", parent=self.root)
+            return
+        self.classifier_path, self.classifier = p, c
+        if c.retrained_on_load:
+            messagebox.showinfo(TITLE, "This classifier was saved by a different version of "
+                                "scikit-learn, so it was retrained from its saved training "
+                                f"pixels ({c.retrained_on_load}). Results can differ slightly "
+                                "from the run that made it.", parent=self.root)
+        self.classifier_lbl.config(text=f"{os.path.basename(p)}: version {c.revision}, cutoff "
+                                        f"{c.cutoff:.2f}, trained on {len(c.trained_on)} image(s)"
+                                        f" (click again to stop using it)")
+
     def _review_from_worker(self, prep, index, total):
         """Called on the analysis thread: show the review window on the main thread and
         wait for the user's decision."""
@@ -678,6 +762,8 @@ class App:
             if d.get("mode"):                 # next image opens the same way
                 self._review_mode = d["mode"]
                 self.settings["review_mode"] = d["mode"]
+            if d.get("puncta_method"):
+                self._review_method = d["puncta_method"]
             box.update(d)
             ev.set()
 
@@ -686,7 +772,11 @@ class App:
                 ThresholdReview(self.root, prep, self._run_params, index, total,
                                 done=finished,
                                 start_mode=getattr(self, "_review_mode", None)
-                                or self.settings.get("review_mode", "threshold"))
+                                or self.settings.get("review_mode", "threshold"),
+                                session=self._clf_session,
+                                start_method=getattr(self, "_review_method", None)
+                                or ("classifier" if self._clf_session.get("clf")
+                                    else "threshold"))
             except Exception:
                 self.say("ERROR opening the threshold review:\n" + traceback.format_exc())
                 box.update(action="stop")
@@ -733,8 +823,24 @@ class App:
             shape_factors=self.shape_var.get(),
             shape_stability=self.stability_var.get(),
             manual_thresholds=self.manual_var.get(),
-            thresholds_file=self.recorded_path)
+            thresholds_file=self.recorded_path,
+            background_radius_um=max(self._f("background_radius_um", 0.0), 0.0),
+            classifier_file=self.classifier_path)
         self._run_params = params
+        self._review_method = None
+        # the classifier carried from image to image in the review windows; a loaded one
+        # is copied so that retraining it here does not change the file's version
+        if self.classifier is not None:
+            from intestinal_gfp.classifier import PunctaClassifier
+            self._clf_session = {"clf": PunctaClassifier.load(self.classifier_path)}
+            self.say(f"puncta classifier: {self.classifier.summary()}"
+                     + ("" if params.manual_thresholds else " - applied to every image"))
+        else:
+            self._clf_session = {}
+        if params.background_radius_um > 0:
+            self.say(f"background subtracted before segmentation (radius "
+                     f"{params.background_radius_um:g} µm); intensities measured on the "
+                     f"unsubtracted GFP")
         recorded = {}
         if self.recorded_path:
             from intestinal_gfp.batch import read_thresholds
@@ -760,7 +866,9 @@ class App:
                                 on_warning=lambda m: self.say("WARNING: " + m),
                                 review=(self._review_from_worker
                                         if params.manual_thresholds else None),
-                                thresholds=recorded)
+                                thresholds=recorded,
+                                classifier=(self.classifier
+                                            if not params.manual_thresholds else None))
                 self.say(f"\nanalysed {len(res['rows'])}, skipped {len(res['skipped'])}")
                 for k, v in res["residual_summary"].items():
                     self.say(f"  median residual, {k}: {v:.4f}")
@@ -771,6 +879,11 @@ class App:
                 if n_hand:
                     self.say(f"thresholds set by hand or re-used for {n_hand} image(s); "
                              f"all thresholds recorded in thresholds.csv")
+                n_clf = sum(1 for t in res["thresholds"]
+                            if t.get("puncta_method") == "classifier")
+                if n_clf:
+                    self.say(f"puncta found with a classifier in {n_clf} image(s); the "
+                             f"classifier(s) are saved in {os.path.join(outdir, 'classifiers')}")
                 self.say(f"wrote {os.path.join(outdir, 'per_animal.csv')}")
             except RunStopped:
                 self.say("run stopped before any image was analysed; nothing written")

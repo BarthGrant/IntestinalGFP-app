@@ -11,3 +11,5 @@ czifile>=2019.7
 tifffile>=2021.7
 matplotlib>=3.5
 imagecodecs>=2021.7
+scikit-learn>=1.0
+joblib>=1.0
