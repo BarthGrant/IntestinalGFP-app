@@ -344,9 +344,14 @@ def roi_robust_stats(gfp: np.ndarray, mask: np.ndarray):
 
 def segment_puncta(gfp: np.ndarray, mask: np.ndarray, pixel_size_nm: float,
                    k_sigma: float = 2.5, min_area_um2: float = 0.078,
-                   smooth_px: float = 1.0, threshold: "float | None" = None):
+                   smooth_px: float = 1.0, threshold: "float | None" = None,
+                   upper: "float | None" = None):
     """Detect puncta inside the ROI at median + k * robust sigma of ROI pixels,
-    or at a given threshold (set by hand)."""
+    or at a given threshold (set by hand).  ``upper`` is an optional upper limit, as
+    in MetaMorph's inclusive threshold: only pixels between the two limits count, and
+    pixels brighter than ``upper`` are left out.  With an upper limit the objects are
+    the connected patches of selected pixels, as MetaMorph counts them: removing bright
+    pixels hollows bright puncta into rings, which watershed splitting would shatter."""
     px_um = pixel_size_nm / 1000.0
     vals = gfp[mask]
     if vals.size == 0:
@@ -355,8 +360,13 @@ def segment_puncta(gfp: np.ndarray, mask: np.ndarray, pixel_size_nm: float,
     thr = med + k_sigma * sig if threshold is None else float(threshold)
     sm = ndi.gaussian_filter(gfp, smooth_px) if smooth_px else gfp
     fg = (sm > thr) & mask
+    if upper is not None:
+        fg &= sm <= float(upper)
     min_px = max(int(min_area_um2 / (px_um ** 2)), 1)
     fg = remove_small(fg, min_px)
+    if upper is not None:
+        lbl, _ = ndi.label(fg)
+        return lbl.astype(np.int32), thr
     seeds = h_maxima(np.where(fg, sm, 0), max(sig, 1e-6))
     markers, _ = ndi.label(seeds)
     lbl = watershed(-sm, markers, mask=fg)

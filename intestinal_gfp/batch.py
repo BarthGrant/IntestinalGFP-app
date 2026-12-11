@@ -43,9 +43,10 @@ class RunStopped(Exception):
 
 
 def read_thresholds(path: str) -> dict:
-    """``{file name: (roi_threshold, puncta_threshold)}`` from a thresholds.csv.
+    """``{file name: {'roi', 'puncta', 'mask'}}`` from a thresholds.csv.
 
-    Either column may be blank, meaning automatic for that step.
+    'roi' and 'puncta' are thresholds (None = automatic for that step); 'mask' is the
+    path of a hand-drawn outline saved by that run (None if the outline was thresholded).
     """
     def num(v):
         try:
@@ -53,13 +54,37 @@ def read_thresholds(path: str) -> dict:
             return x if np.isfinite(x) else None
         except (TypeError, ValueError):
             return None
+    base = os.path.dirname(os.path.abspath(path))
     out = {}
     with open(path, newline="", encoding="utf-8-sig") as fh:
         for row in csv.DictReader(fh):
-            if row.get("file"):
-                out[os.path.basename(row["file"])] = (num(row.get("roi_threshold")),
-                                                      num(row.get("puncta_threshold")))
+            if not row.get("file"):
+                continue
+            m = (row.get("outline_mask") or "").strip()
+            out[os.path.basename(row["file"])] = {
+                "roi": num(row.get("roi_threshold")),
+                "puncta": num(row.get("puncta_threshold")),
+                "upper": num(row.get("puncta_threshold_upper")),
+                "mask": (m if os.path.isabs(m) else os.path.join(base, m)) if m else None}
     return out
+
+
+def save_outline(mask: np.ndarray, outdir: str, stem: str, pixel_size_nm: float) -> str:
+    """Write a drawn outline as an 8-bit TIFF (255 inside), with its pixel size."""
+    import tifffile
+    d = os.path.join(outdir, "rois")
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, f"{stem}_outline.tif")
+    px_per_cm = 1e7 / pixel_size_nm
+    tifffile.imwrite(p, (np.asarray(mask, bool) * 255).astype(np.uint8),
+                     resolution=(px_per_cm, px_per_cm), resolutionunit="CENTIMETER",
+                     metadata={"unit": "um", "axes": "YX"})
+    return p
+
+
+def load_outline(path: str) -> np.ndarray:
+    import tifffile
+    return tifffile.imread(path) > 0
 
 
 def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
@@ -72,8 +97,11 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
     and returns ``{'action': 'accept', 'roi': float, 'puncta': float}``,
     ``{'action': 'skip'}``, ``{'action': 'auto_rest'}`` (accept the automatic
     thresholds for this and every later image) or ``{'action': 'stop'}``.
-    ``thresholds`` maps file names to ``(roi, puncta)`` thresholds re-used from an
-    earlier run; an image not listed there is reviewed, or analysed automatically.
+    The accept dict may also carry ``'mask'``: an outline drawn by hand, which replaces
+    the thresholded outline and is saved under ``rois/``.
+    ``thresholds`` maps file names to ``{'roi', 'puncta', 'mask'}`` (from
+    ``read_thresholds``) re-used from an earlier run; an image not listed there is
+    reviewed, or analysed automatically.
     The thresholds used for every image are written to ``thresholds.csv``.
 
     Returns ``{'rows', 'skipped', 'warnings', 'outputs', 'residual_summary', 'stopped'}``.
@@ -104,11 +132,24 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
             skipped.append((f, str(exc)))
             _warn(f"SKIPPED {name}: {exc}")
             continue
-        roi_t = punc_t = None
+        roi_t = punc_t = upper = mask = None
         source = "auto"
         if name in thresholds:
-            roi_t, punc_t = thresholds[name]
-            source = "earlier run" if (roi_t is not None or punc_t is not None) else "auto"
+            rec = thresholds[name]
+            if not isinstance(rec, dict):            # (roi, puncta) tuples
+                rec = {"roi": rec[0], "puncta": rec[1], "mask": None}
+            roi_t, punc_t, upper = rec.get("roi"), rec.get("puncta"), rec.get("upper")
+            if rec.get("mask"):
+                try:
+                    mask = load_outline(rec["mask"])
+                except Exception as exc:
+                    skipped.append((f, f"could not read its drawn outline: {exc}"))
+                    _warn(f"SKIPPED {name}: could not read its drawn outline "
+                          f"{rec['mask']}: {exc}")
+                    continue
+            source = ("earlier run" if (roi_t is not None or punc_t is not None
+                                        or upper is not None or mask is not None)
+                      else "auto")
         elif review is not None and not reviewing_off:
             decision = review(prep, i, len(files))
             act = decision.get("action")
@@ -123,17 +164,28 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                 reviewing_off = True
             else:
                 roi_t, punc_t = decision.get("roi"), decision.get("puncta")
-                source = "by hand" if (roi_t is not None or punc_t is not None) else "auto"
+                mask, upper = decision.get("mask"), decision.get("upper")
+                source = ("by hand" if (roi_t is not None or punc_t is not None
+                                        or upper is not None or mask is not None)
+                          else "auto")
         try:
             res = finish_image(prep, params, roi_t, punc_t,
-                               mode="recorded" if source == "earlier run" else "manual")
+                               mode="recorded" if source == "earlier run" else "manual",
+                               roi_mask=mask, puncta_upper=upper)
         except Exception as exc:
             skipped.append((f, str(exc)))
             _warn(f"SKIPPED {name}: {exc}")
             continue
         r = res["row"]
-        used.append(dict(file=name, set=source, roi_threshold=r["roi_threshold"],
+        stem0 = os.path.splitext(name)[0]
+        mask_rel = ""
+        if mask is not None:
+            mp = save_outline(mask, outdir, stem0, prep["acq"].pixel_size_nm)
+            mask_rel = os.path.relpath(mp, outdir)
+        used.append(dict(file=name, set=source, outline=r["outline_mode"],
+                         outline_mask=mask_rel, roi_threshold=r["roi_threshold"],
                          puncta_threshold=r["puncta_threshold"],
+                         puncta_threshold_upper=r["puncta_threshold_upper"],
                          roi_threshold_auto=r["roi_threshold_auto"],
                          puncta_threshold_auto=r["puncta_threshold_auto"],
                          puncta_k_sigma_effective=r["puncta_k_sigma_effective"]))

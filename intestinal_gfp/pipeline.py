@@ -87,18 +87,29 @@ def prepare_image(path: str, refset: ReferenceSet, params: Params,
 
 
 def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = None,
-                 puncta_threshold: "float | None" = None, mode: "str | None" = None) -> dict:
+                 puncta_threshold: "float | None" = None, mode: "str | None" = None,
+                 roi_mask: "np.ndarray | None" = None,
+                 puncta_upper: "float | None" = None) -> dict:
     """Segment and measure a prepared image.
 
     With no thresholds given this is the automatic analysis.  A threshold given here
     (set by hand, or re-used from an earlier run) replaces the automatic one; the
     automatic values are still recorded next to it.  ``mode`` labels where given
     thresholds came from ('manual' by default, 'recorded' when re-used from a file).
+    ``roi_mask`` is an intestine outline drawn by hand; it replaces the thresholded
+    outline (and ``roi_threshold``) entirely and is used exactly as drawn.
+    ``puncta_upper`` is an upper intensity limit for puncta pixels (None = no limit).
     """
     path, acq, chk = prep["path"], prep["acq"], prep["check"]
     gfp_img, af_img, resid = prep["gfp"], prep["autofluor"], prep["residual"]
-    manual = roi_threshold is not None or puncta_threshold is not None
-    if roi_threshold is None:
+    manual = (roi_threshold is not None or puncta_threshold is not None
+              or roi_mask is not None or puncta_upper is not None)
+    if roi_mask is not None:
+        roi = np.asarray(roi_mask, bool)
+        if roi.shape != gfp_img.shape:
+            raise ValueError(f"drawn outline is {roi.shape}, image is {gfp_img.shape}")
+        roi_thr = float("nan")
+    elif roi_threshold is None:
         roi, roi_thr = prep["roi_auto"], prep["roi_threshold_auto"]
     else:
         from .core import intestine_mask_at
@@ -123,7 +134,7 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
     lbl, puncta_thr = segment_puncta(
         gfp_img, roi, acq.pixel_size_nm, k_sigma=params.puncta_k_sigma,
         min_area_um2=params.puncta_min_area_um2, smooth_px=params.puncta_smooth_px,
-        threshold=p_thr)
+        threshold=p_thr, upper=puncta_upper)
     pm = measure_puncta(lbl, gfp_img, acq.pixel_size_nm)
 
     gfp_in = gfp_img[roi]
@@ -159,9 +170,14 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
         "puncta_intensity_median": float(np.median(pm["mean_intensity"])) if pm["mean_intensity"].size else float("nan"),
         "punctate_fraction_of_gfp": float(punct_sum / gfp_in.sum()) if gfp_in.sum() > 0 else float("nan"),
         "puncta_threshold": float(puncta_thr),
+        "puncta_threshold_upper": (float(puncta_upper) if puncta_upper is not None
+                                   else float("nan")),
         "threshold_mode": (mode or "manual") if manual else "auto",
+        "outline_mode": "drawn" if roi_mask is not None else "threshold",
         "roi_threshold_auto": prep["roi_threshold_auto"],
-        "puncta_threshold_auto": prep["puncta_threshold_auto"],
+        # automatic cutoff for the outline actually used (median + k*SD inside it)
+        "puncta_threshold_auto": (float(med + params.puncta_k_sigma * sig)
+                                  if roi.any() else float("nan")),
         "puncta_k_sigma_effective": float(k_eff),
         # acquisition / QC
         "pixel_size_nm": acq.pixel_size_nm,
@@ -303,13 +319,17 @@ def write_run_settings(path: str, refset: ReferenceSet, params: Params,
             fh.write(f"  {f}\n")
         if thresholds_used:
             n_hand = sum(1 for t in thresholds_used if t["set"] != "auto")
-            fh.write(f"\nTHRESHOLDS ({n_hand} of {len(thresholds_used)} images not automatic; "
+            n_drawn = sum(1 for t in thresholds_used if t["outline"] == "drawn")
+            fh.write(f"\nTHRESHOLDS ({n_hand} of {len(thresholds_used)} images not automatic, "
+                     f"{n_drawn} with outlines drawn by hand (saved in rois/); "
                      f"also in thresholds.csv)\n")
-            fh.write(f"  {'file':28s}{'set':>13s}{'intestine':>12s}{'(auto)':>10s}"
-                     f"{'puncta':>10s}{'(auto)':>10s}{'k':>7s}\n")
+            fh.write(f"  {'file':28s}{'set':>13s}{'outline':>10s}{'intestine':>12s}{'(auto)':>10s}"
+                     f"{'puncta':>10s}{'upper':>10s}{'(auto)':>10s}{'k':>7s}\n")
             for t in thresholds_used:
-                fh.write(f"  {t['file'][:27]:28s}{t['set']:>13s}{t['roi_threshold']:>12.4g}"
+                fh.write(f"  {t['file'][:27]:28s}{t['set']:>13s}{t['outline']:>10s}"
+                         f"{t['roi_threshold']:>12.4g}"
                          f"{t['roi_threshold_auto']:>10.4g}{t['puncta_threshold']:>10.4g}"
+                         f"{t.get('puncta_threshold_upper', float('nan')):>10.4g}"
                          f"{t['puncta_threshold_auto']:>10.4g}"
                          f"{t['puncta_k_sigma_effective']:>7.2f}\n")
         fh.write(f"\nACCEPTED ACQUISITION MISMATCHES ({len(warnings_seen)})\n")
