@@ -249,6 +249,7 @@ class ThresholdReview:
         self.brush = tk.IntVar(value=1)
         ttk.Spinbox(crow, from_=0, to=8, width=3, textvariable=self.brush).pack(side="left", padx=3)
         ttk.Button(crow, text="Train", command=self._train).pack(side="left", padx=(10, 3))
+        ttk.Button(crow, text="Check", command=self._check).pack(side="left", padx=3)
         ttk.Button(crow, text="Clear strokes", command=self._clear_strokes).pack(side="left", padx=3)
         self.clf_status = ttk.Label(self.clf_frame, text="", foreground="#333")
         self.clf_status.grid(row=2, column=1, columnspan=3, sticky="w")
@@ -493,6 +494,42 @@ class ThresholdReview:
         self._update_clf_widgets()
         self._schedule()
 
+    def _check(self):
+        """Cross-check the classifier on strokes held out of training."""
+        from tkinter import messagebox
+        c = self.session.get("clf")
+        if c is None or not c.trained:
+            messagebox.showinfo("Check classifier", "Train the classifier first.",
+                                parent=self.win)
+            return
+        if self._pending().any():
+            messagebox.showinfo("Check classifier", "Press Train first so the newest "
+                                "strokes are included.", parent=self.win)
+            return
+        self.win.config(cursor="watch")
+        self.win.update_idletasks()
+        try:
+            v = c.validate(cutoff=float(self.cut_var.get()))
+        except Exception as exc:
+            messagebox.showwarning("Check classifier", str(exc), parent=self.win)
+            return
+        finally:
+            self.win.config(cursor="")
+        messagebox.showinfo(
+            "Check classifier",
+            f"Strokes were held out whole, {v['folds']} times in turn, and predicted by a "
+            f"classifier trained on the rest (cutoff {v['cutoff']:.2f}):\n\n"
+            f"  puncta pixels called puncta:          {v['puncta_agreement_pct']:.0f}%\n"
+            f"  background pixels called background:  {v['background_agreement_pct']:.0f}%\n"
+            f"  balanced agreement:                   {v['balanced_pct']:.0f}%\n\n"
+            f"({v['puncta_strokes']} puncta and {v['background_strokes']} background "
+            f"strokes.) Low puncta agreement: paint more puncta, especially dim ones, or "
+            f"lower the cutoff. Low background agreement: paint more of what it wrongly "
+            f"calls puncta. Painting on several images, including each genotype, makes "
+            f"the check more meaningful. The result is saved with the classifier.",
+            parent=self.win)
+        self._update_clf_widgets()
+
     def _update_clf_widgets(self):
         c = self.session.get("clf")
         is_clf = self.method.get() == "classifier"
@@ -500,8 +537,12 @@ class ThresholdReview:
         pend = int(self._pending().sum())
         if c is not None:
             n = c.n_samples()
+            v = c.validation if trained else None
+            chk = (f"; check: puncta {v['puncta_agreement_pct']:.0f}%, background "
+                   f"{v['background_agreement_pct']:.0f}%"
+                   if v and v.get("revision") == c.revision else "")
             txt = (f"trained (version {c.revision}) on {n[2]} puncta / {n[1]} background "
-                   f"pixels from {len(c.trained_on)} image(s)" if trained else
+                   f"pixels from {len(c.trained_on)} image(s){chk}" if trained else
                    f"{n[2]} puncta / {n[1]} background pixels collected, not trained yet")
         else:
             txt = "not trained: paint puncta and background, then press Train"

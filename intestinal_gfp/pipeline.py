@@ -12,10 +12,11 @@ import numpy as np
 import tifffile
 
 from . import __version__
-from .core import (read_metadata, read_spectral_stack, unmix, despike,
+from .core import (read_metadata, read_spectral_stack, read_planes, unmix, despike,
                    intestine_mask, segment_puncta, measure_puncta, roi_robust_stats,
-                   subtract_background)
-from .references import ReferenceSet, ANGLE_WARN_DEG, STALE_DAYS
+                   subtract_background, condition_number)
+from .references import (ReferenceSet, ReferenceError, ANGLE_WARN_DEG, STALE_DAYS,
+                         min_pairwise_angle)
 from .shape import shape_factors, stability_scan
 
 
@@ -43,6 +44,11 @@ class Params:
     thresholds_file: str = ""         # thresholds re-used from an earlier run
     background_radius_um: float = 0.0  # >0: subtract background before segmenting
     classifier_file: str = ""         # trained puncta classifier applied to every image
+    analysed_component: str = ""      # component analysed for puncta ("" = main signal)
+    af_source: str = "reference"      # 'reference', 'controls' or 'per_image'
+    af_control_files: list = field(default_factory=list)
+    z_projection: str = "max"         # z-stacks: 'max', 'sum' or 'each' (slice by slice)
+    min_extra_bands: int = 1          # bands needed beyond the number of components
 
     def to_dict(self):
         return asdict(self)
@@ -50,27 +56,114 @@ class Params:
 
 # --------------------------------------------------------------------------- #
 
-def prepare_image(path: str, refset: ReferenceSet, params: Params,
-                  on_warning=None) -> dict:
-    """Read, check and unmix one spectral CZI, and work out the automatic thresholds.
+def safe_name(name: str) -> str:
+    return "".join(c if (c.isalnum() or c in "-_.") else "_" for c in name).strip("_")
+
+
+def image_units(path: str, params: Params) -> list:
+    """The analysis units of one file: the file itself, or one unit per time point
+    (time series) and per z-slice (z-stacks analysed slice by slice)."""
+    acq = read_metadata(path)
+    n_t, n_z = max(int(acq.n_t or 1), 1), max(int(acq.n_z or 1), 1)
+    name = os.path.basename(path)
+    zs = range(n_z) if (params.z_projection == "each" and n_z > 1) else [None]
+    units = []
+    for t in range(n_t):
+        for z in zs:
+            tags = ([f"t{t + 1}"] if n_t > 1 else []) + ([f"z{z + 1}"] if z is not None else [])
+            units.append({"path": path, "t": t if n_t > 1 else None, "z": z,
+                          "label": f"{name} [{' '.join(tags)}]" if tags else name})
+    return units
+
+
+def prepare_image(path, refset: ReferenceSet, params: Params,
+                  on_warning=None, autofluor_controls=None) -> dict:
+    """Read, check and unmix one spectral CZI (or one unit of it, from
+    ``image_units``), and work out the automatic thresholds.
 
     Everything up to segmentation; ``finish_image`` does the rest.  Splitting the two
     lets the user review and change the thresholds in between.
-    ``on_warning(message)`` is called for each advisory settings mismatch.
+    ``on_warning(message)`` is called for each advisory message.
+    ``autofluor_controls`` (a ControlAutofluorescence) supplies the autofluorescence
+    spectrum when ``params.af_source`` is 'controls'.
     Raises ValueError if the image cannot be unmixed with this reference set.
     """
+    unit = path if isinstance(path, dict) else {"path": path, "t": None, "z": None,
+                                                "label": os.path.basename(path)}
+    path, label = unit["path"], unit["label"]
+    warn = (lambda m: on_warning(f"{label}: {m}")) if on_warning else (lambda m: None)
     acq = read_metadata(path)
     chk = refset.check_image(acq, strict=params.strict_settings_match)
     if chk["refuse"]:
-        raise ValueError(f"{os.path.basename(path)}: {chk['reason']}")
+        raise ValueError(f"{label}: {chk['reason']}")
     for w in chk["warnings"]:
-        if on_warning:
-            on_warning(f"{os.path.basename(path)}: {w}")
+        warn(w)
+    if refset.learn_ranges(acq, os.path.basename(path)):
+        warn(f"reference set '{refset.name}' did not record its band wavelength ranges; "
+             f"taken from this image, which has the same bands")
 
-    stack = read_spectral_stack(path, acq)
-    raw_total = stack.sum(axis=0)
-    comps, resid = unmix(stack, refset.matrix)
-    af_img, gfp_img = comps[0], comps[1]
+    planes = read_planes(path, acq)                       # T, Z, C, Y, X
+    n_t, n_z = planes.shape[:2]
+    t = unit["t"] or 0
+    if t >= n_t or (unit["z"] is not None and unit["z"] >= n_z):
+        raise ValueError(f"{label}: the file has {n_t} time point(s) and {n_z} slice(s)")
+    zsel = [unit["z"]] if unit["z"] is not None else list(range(n_z))
+    sub = planes[t, zsel]                                 # (n_planes, C, Y, X)
+    k = int(np.argmax(sub.reshape(len(zsel), -1).sum(axis=1))) if len(zsel) > 1 else 0
+    try:
+        plan = refset.plan(acq, stack=sub[k], min_extra_bands=params.min_extra_bands)
+    except ReferenceError as exc:
+        raise ValueError(f"{label}: {exc}")
+    for w in plan["warnings"]:
+        warn(w)
+    idx, names = plan["band_idx"], plan["names"]
+    refs = np.array(plan["refs"], float)
+
+    # where the autofluorescence spectrum comes from
+    af_note = "reference set"
+    if params.af_source == "controls":
+        if autofluor_controls is None:
+            raise ValueError(f"{label}: autofluorescence from control images was chosen, "
+                             f"but no control images were given")
+        refs[0] = autofluor_controls.spectrum_for(acq, plan, sub[k][idx])
+        af_note = "control images"
+    elif params.af_source == "per_image":
+        from .autofluor import estimate_image_autofluorescence, PER_IMAGE_WARN_DEG
+        spec, n_px, ang = estimate_image_autofluorescence(sub[k][idx], refs)
+        if spec is None:
+            warn(f"too few nearly signal-free granule pixels ({n_px}) to estimate this "
+                 f"image's own autofluorescence; the reference spectrum was used")
+            af_note = "reference set (own estimate failed)"
+        else:
+            refs[0] = spec
+            af_note = f"this image ({n_px} px, {ang:.1f} deg from reference)"
+            if ang > PER_IMAGE_WARN_DEG:
+                warn(f"this image's own autofluorescence spectrum differs from the "
+                     f"reference by {ang:.1f} deg; it may include signal - check against "
+                     f"control images")
+    angle = min_pairwise_angle(refs)
+    cond = condition_number(refs)
+
+    # unmix each plane, then project z-stacks
+    comps, resids, totals = [], [], []
+    for zi in range(len(zsel)):
+        c, r = unmix(sub[zi][idx], refs)
+        comps.append(c)
+        resids.append(r)
+        totals.append(sub[zi].sum(axis=0))
+    if len(zsel) == 1:
+        C, resid, raw_total = comps[0], resids[0], totals[0]
+    elif params.z_projection == "sum":
+        C, resid, raw_total = np.sum(comps, axis=0), np.sum(resids, axis=0), np.sum(totals, axis=0)
+    else:
+        C, resid, raw_total = np.max(comps, axis=0), np.max(resids, axis=0), np.max(totals, axis=0)
+
+    analysed = params.analysed_component or refset.signal_name
+    if analysed not in names:
+        raise ValueError(f"{label}: component '{analysed}' is not in reference set "
+                         f"'{refset.name}' ({', '.join(names)})")
+    af_img, gfp_img = C[0], C[names.index(analysed)]
+    components = {n: C[i] for i, n in enumerate(names)}
     gfp_img, n_spikes = despike(gfp_img, raw_total=raw_total,
                                 z=params.despike_z, size=params.despike_size)
 
@@ -78,15 +171,20 @@ def prepare_image(path: str, refset: ReferenceSet, params: Params,
         af_img, acq.pixel_size_nm, smooth_um=params.roi_smooth_um,
         close_um=params.roi_close_um, dilate_um=params.roi_dilate_um,
         min_area_um2=params.roi_min_area_um2, keep_largest=params.roi_keep_largest)
-    # segmentation works on the background-subtracted GFP when that is switched on;
-    # intensities are always measured on the unmixed GFP itself
+    # segmentation works on the background-subtracted signal when that is switched on;
+    # intensities are always measured on the unmixed signal itself
     gfp_seg = subtract_background(gfp_img, params.background_radius_um, acq.pixel_size_nm)
     med, sig = roi_robust_stats(gfp_seg, roi_auto)
     puncta_thr_auto = med + params.puncta_k_sigma * sig if roi_auto.any() else float("nan")
-    sat = (int((stack >= (2 ** int(acq.bit_depth[0]) - 1)).any(axis=0).sum())
+    sat = (int((sub >= (2 ** int(acq.bit_depth[0]) - 1)).any(axis=(0, 1)).sum())
            if acq.bit_depth else -1)
-    return {"path": path, "acq": acq, "check": chk, "gfp": gfp_img, "gfp_seg": gfp_seg,
-            "autofluor": af_img,
+    return {"path": path, "label": label, "acq": acq, "check": chk, "gfp": gfp_img,
+            "gfp_seg": gfp_seg, "autofluor": af_img, "components": components,
+            "analysed": analysed, "af_note": af_note,
+            "plan": {"mode": plan["mode"], "n_bands": len(idx), "angle_deg": angle,
+                     "condition_number": cond, "ratio": plan["ratio"],
+                     "dropped": plan["dropped"]},
+            "n_planes": len(zsel), "t": unit["t"], "z": unit["z"],
             "residual": resid, "raw_max": float(raw_total.max()), "saturated_px": sat,
             "n_spikes": int(n_spikes), "roi_smoothed": roi_smoothed,
             "roi_auto": roi_auto, "roi_threshold_auto": float(roi_thr_auto),
@@ -165,7 +263,7 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
     punct_sum = float(gfp_img[punct_mask & roi].sum())
 
     row = {
-        "file": os.path.basename(path),
+        "file": prep.get("label", os.path.basename(path)),
         "path": path,
         # abundance
         "gfp_mean_in": float(gfp_in.mean()) if gfp_in.size else float("nan"),
@@ -210,7 +308,23 @@ def finish_image(prep: dict, params: Params, roi_threshold: "float | None" = Non
         "raw_saturated_px": prep["saturated_px"],
         "despiked_px": prep["n_spikes"],
         "acquisition_mismatch": "; ".join(chk["warnings"]) if chk["warnings"] else "",
+        # unmixing
+        "analysed_component": prep.get("analysed", "gfp"),
+        "unmix_mode": prep.get("plan", {}).get("mode", "exact"),
+        "bands_used": prep.get("plan", {}).get("n_bands", len(acq.bands)),
+        "unmix_angle_deg": prep.get("plan", {}).get("angle_deg", float("nan")),
+        "unmix_condition_number": prep.get("plan", {}).get("condition_number", float("nan")),
+        "detector_ratio": (prep.get("plan", {}).get("ratio") if prep.get("plan", {}).get("ratio")
+                           is not None else float("nan")),
+        "autofluor_source": prep.get("af_note", "reference set"),
+        "planes": prep.get("n_planes", 1),
     }
+    # mean of every other unmixed component inside the ROI
+    for cname, cimg in (prep.get("components") or {}).items():
+        if cname in ("autofluorescence", prep.get("analysed")):
+            continue
+        row[f"comp_{safe_name(cname).lower()}_mean_in"] = (float(cimg[roi].mean()) if roi.any()
+                                                      else float("nan"))
 
     if params.shape_factors:
         sf = shape_factors(gfp_seg, roi, acq.pixel_size_nm,

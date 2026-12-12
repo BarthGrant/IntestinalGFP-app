@@ -9,9 +9,12 @@ import datetime as _dt
 
 import numpy as np
 
-from .core import read_metadata, read_spectral_stack, spectral_angle
+from .core import read_metadata, spectral_angle
 from .references import (build_reference_set, compare_genotype_autofluorescence,
-                         GENOTYPE_ANGLE_WARN_DEG, ReferenceError)
+                         GENOTYPE_ANGLE_WARN_DEG, ReferenceError, load_projected_stack,
+                         add_ranges_from_image)
+
+EXTRA_COLOURS = ("#d1495b", "#3b6fb6", "#e08e0b", "#7b4fa0")
 
 
 # --------------------------------------------------------------------------- #
@@ -98,19 +101,70 @@ def open_builder(parent, ref_folder, on_saved=None):
     win.transient(parent)
 
     state = {"path": None, "stack": None, "acq": None, "display": None,
-             "gfp": [], "autofluor": [], "af_b": [], "target": "gfp",
+             "gfp": [], "autofluor": [], "af_b": [], "extra": {}, "target": "gfp",
              "mask": None}
 
     top = ttk.Frame(win); top.pack(fill="x", padx=8, pady=6)
     ttk.Button(top, text="Open CZI...", command=lambda: _open(None)).pack(side="left")
     ttk.Label(top, text="   region is:").pack(side="left")
     tgt = tk.StringVar(value="gfp")
-    for val, lab in (("gfp", "GFP"), ("autofluor", "autofluorescence"),
+    sig_name = tk.StringVar(value="gfp")
+    extra_name = tk.StringVar(value="tagRFP-t")
+    ttk.Radiobutton(top, text="main signal, named", variable=tgt, value="gfp").pack(side="left", padx=3)
+    ttk.Entry(top, textvariable=sig_name, width=9).pack(side="left")
+    for val, lab in (("autofluor", "autofluorescence"),
                      ("af_b", "autofluorescence, 2nd genotype")):
-        ttk.Radiobutton(top, text=lab, variable=tgt, value=val,
-                        command=lambda: state.update(target=tgt.get())).pack(side="left", padx=3)
-    ttk.Button(top, text="Import FIJI RoiSet...",
-               command=lambda: _import_roiset()).pack(side="right")
+        ttk.Radiobutton(top, text=lab, variable=tgt, value=val).pack(side="left", padx=3)
+    ttk.Radiobutton(top, text="another fluorophore, named", variable=tgt,
+                    value="extra").pack(side="left", padx=3)
+    ttk.Entry(top, textvariable=extra_name, width=10).pack(side="left")
+    tools = ttk.Frame(win); tools.pack(fill="x", padx=8)
+    ttk.Button(tools, text="Import FIJI RoiSet...",
+               command=lambda: _import_roiset()).pack(side="left")
+    ttk.Button(tools, text="Add band ranges to an older reference set...",
+               command=lambda: _add_ranges()).pack(side="right")
+
+    def _key():
+        """(state key, label, colour) for the current region type."""
+        k = tgt.get()
+        if k == "extra":
+            n = extra_name.get().strip() or "fluorophore"
+            names = list(state["extra"]) + ([n] if n not in state["extra"] else [])
+            return ("extra", n, EXTRA_COLOURS[names.index(n) % len(EXTRA_COLOURS)])
+        lab = {"gfp": sig_name.get().strip() or "gfp", "autofluor": "autofluorescence",
+               "af_b": "autofluorescence 2"}[k]
+        return (k, lab, {"gfp": "#2f8f4e", "autofluor": "#8a8a8a", "af_b": "#c0392b"}[k])
+
+    def _add_region(mask):
+        k, lab, col = _key()
+        if k == "extra":
+            state["extra"].setdefault(lab, []).append((state["path"], mask))
+        else:
+            state[k].append((state["path"], mask))
+        ax.contour(mask, levels=[0.5], colors=col, linewidths=1.2)
+        canvas.draw_idle()
+        extra_txt = "".join(f", {n} {len(v)}" for n, v in state["extra"].items())
+        say(f"added {lab} region: {int(mask.sum())} px from {os.path.basename(state['path'])} "
+            f"(totals: {sig_name.get() or 'gfp'} {len(state['gfp'])}, "
+            f"AF {len(state['autofluor'])}, AF-2 {len(state['af_b'])}{extra_txt})")
+
+    def _add_ranges():
+        rp = filedialog.askopenfilename(title="Choose the reference set (.json)",
+                                        filetypes=[("reference set", "*.json")],
+                                        initialdir=ref_folder)
+        if not rp:
+            return
+        cp = filedialog.askopenfilename(title="Choose one CZI taken with that set's settings",
+                                        filetypes=[("Carl Zeiss Image", "*.czi")])
+        if not cp:
+            return
+        try:
+            rs = add_ranges_from_image(rp, cp)
+        except Exception as exc:
+            messagebox.showerror("Build reference set", str(exc))
+            return
+        say(f"recorded the band ranges of '{rs.name}' from {os.path.basename(cp)}; it can now "
+            f"be converted to images taken with other bands")
 
     fig = Figure(figsize=(7.2, 5.2), dpi=100)
     ax = fig.add_subplot(111)
@@ -141,7 +195,7 @@ def open_builder(parent, ref_folder, on_saved=None):
             return
         try:
             acq = read_metadata(p)
-            stack = read_spectral_stack(p, acq)
+            stack = load_projected_stack(p)
         except Exception as exc:
             messagebox.showerror("Build reference set", str(exc))
             return
@@ -166,15 +220,7 @@ def open_builder(parent, ref_folder, on_saved=None):
         if mask.sum() < 20:
             say("region too small (<20 px) — ignored")
             return
-        key = tgt.get()
-        state[key].append((state["path"], mask))
-        ax.contour(mask, levels=[0.5],
-                   colors={"gfp": "#2f8f4e", "autofluor": "#8a8a8a",
-                           "af_b": "#c0392b"}[key], linewidths=1.2)
-        canvas.draw_idle()
-        say(f"added {key} region: {int(mask.sum())} px from {os.path.basename(state['path'])} "
-            f"(totals: GFP {len(state['gfp'])}, AF {len(state['autofluor'])}, "
-            f"AF-2 {len(state['af_b'])})")
+        _add_region(mask)
 
     lasso = LassoSelector(ax, onselect=_on_select)
     state["lasso"] = lasso
@@ -192,27 +238,28 @@ def open_builder(parent, ref_folder, on_saved=None):
         except Exception as exc:
             messagebox.showerror("Build reference set", str(exc))
             return
-        key = tgt.get()
-        state[key].append((state["path"], m))
-        ax.contour(m, levels=[0.5], colors={"gfp": "#2f8f4e", "autofluor": "#8a8a8a",
-                                            "af_b": "#c0392b"}[key], linewidths=1.2)
-        canvas.draw_idle()
-        say(f"imported {os.path.basename(p)} as {key}: {int(m.sum())} px")
+        _add_region(m)
+        say(f"(imported from {os.path.basename(p)})")
 
     def _preview_and_save():
+        signame = sig_name.get().strip() or "gfp"
         if not state["gfp"] or not state["autofluor"]:
             messagebox.showerror("Build reference set",
-                                 "Need at least one GFP region and one autofluorescence region.")
+                                 f"Need at least one {signame} region and one "
+                                 f"autofluorescence region.")
             return
         try:
             rs = build_reference_set(
                 name=name_var.get().strip() or "unnamed",
                 gfp_regions=state["gfp"], autofluor_regions=state["autofluor"],
                 af_removal=1.0 if strip_var.get() else 0.0,
-                notes=(f"{len(state['gfp'])} GFP region(s), "
-                       f"{len(state['autofluor'])} autofluorescence region(s); "
-                       f"autofluorescence {'stripped' if strip_var.get() else 'not stripped'} "
-                       f"from GFP regions."))
+                signal_name=signame, extra_regions=state["extra"],
+                notes=(f"{len(state['gfp'])} {signame} region(s), "
+                       f"{len(state['autofluor'])} autofluorescence region(s)"
+                       + "".join(f", {len(v)} {n} region(s)" for n, v in state["extra"].items())
+                       + f"; autofluorescence "
+                       f"{'stripped' if strip_var.get() else 'not stripped'} from the "
+                       f"{signame} regions and stripped from any other fluorophore's."))
         except Exception as exc:
             messagebox.showerror("Build reference set", str(exc))
             return
@@ -234,12 +281,12 @@ def open_builder(parent, ref_folder, on_saved=None):
         a2 = f2.add_subplot(111)
         wl = [int(b.split("-Ch")[0]) for b in rs.bands]
         dets = sorted({int(b.split("-Ch")[1]) for b in rs.bands})
+        colours = ["#8a8a8a", "#2f8f4e"] + list(EXTRA_COLOURS)
         for d, ls, mk in zip(dets, ("-", "--", ":"), ("o", "s", "^")):
             ii = [i for i, b in enumerate(rs.bands) if b.endswith(f"Ch{d}")]
-            a2.plot([wl[i] for i in ii], rs.autofluor[ii] / rs.autofluor.max(), ls,
-                    marker=mk, color="#8a8a8a", label=f"autofluorescence (Ch{d})")
-            a2.plot([wl[i] for i in ii], rs.gfp[ii] / rs.gfp.max(), ls,
-                    marker=mk, color="#2f8f4e", label=f"GFP (Ch{d})")
+            for (cname, spec), col in zip(zip(rs.component_names, rs.matrix), colours):
+                a2.plot([wl[i] for i in ii], spec[ii] / max(spec.max(), 1e-12), ls,
+                        marker=mk, color=col, label=f"{cname} (Ch{d})")
         a2.set_xlabel("lambda-scan step (nm)")
         a2.set_ylabel("normalised to own peak")
         a2.legend(frameon=False, fontsize=7)
@@ -265,10 +312,11 @@ def open_builder(parent, ref_folder, on_saved=None):
 
     ttk.Button(bottom, text="Preview and save...", command=_preview_and_save).pack(side="right")
     ttk.Button(bottom, text="Clear regions",
-               command=lambda: (state.update(gfp=[], autofluor=[], af_b=[]),
+               command=lambda: (state.update(gfp=[], autofluor=[], af_b=[], extra={}),
                                 _open(state["path"]) if state["path"] else None,
                                 say("cleared all regions"))).pack(side="right", padx=6)
-    say("Open a CZI, choose what the region is, then drag to outline it. "
+    say("Open a CZI, choose what the region is, then drag to outline it. Add other "
+        "fluorophores (e.g. tagRFP-t) as 'another fluorophore', each with its own name. "
         "Regions from several files are averaged with equal weight. "
         "For a GFP reference, draw in tissue without gut granules (e.g. coelomocytes) "
         "and untick the stripping box; if you must draw in intestine, leave it ticked.")

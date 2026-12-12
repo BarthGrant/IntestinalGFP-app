@@ -67,6 +67,9 @@ class Acquisition:
     numerical_aperture: Any = None
     date: str = ""
     shape: tuple = ()
+    band_ranges: tuple = ()       # (start_nm, end_nm) detection range per band, if recorded
+    n_z: int = 1                  # z-slices
+    n_t: int = 1                  # time points
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -119,6 +122,28 @@ def read_metadata(path: str) -> Acquisition:
     bands = tuple(n for n in names if BAND_RE.match(n))
     comps = tuple(n for n in names if not BAND_RE.match(n))
 
+    # each band's detection range, e.g. 400-537.5 (Ch1) and 537.5-650 (Ch2)
+    ranges = {}
+    for c in root.iter("Channel"):
+        n = c.attrib.get("Name")
+        r = c.find(".//DetectionWavelength/Ranges")
+        if n and n not in ranges and r is not None and r.text:
+            try:
+                a, b = (float(x) for x in r.text.strip().split(",")[0].split("-")[:2])
+                ranges[n] = (a, b)
+            except ValueError:
+                pass
+    band_ranges = (tuple(ranges[b] for b in bands)
+                   if bands and all(b in ranges for b in bands) else ())
+
+    sizes = {}
+    for ax in ("Z", "T"):
+        for e in root.iter(f"Size{ax}"):
+            try:
+                sizes[ax] = max(sizes.get(ax, 1), int(e.text))
+            except (TypeError, ValueError):
+                pass
+
     scaling = {}
     for e in root.iter("Distance"):
         if e.attrib.get("Id") in ("X", "Y"):
@@ -146,19 +171,87 @@ def read_metadata(path: str) -> Acquisition:
         date=(_uniq(root, "CreationDate") or ("",))[0][:10],
         # czifile exposes the array shape under different names across versions
         shape=tuple(getattr(cz, "shape", None) or getattr(cz, "_shape", None) or ()),
+        band_ranges=band_ranges,
+        n_z=sizes.get("Z", 1),
+        n_t=sizes.get("T", 1),
     )
 
 
+def read_planes(path: str, acq: "Acquisition | None" = None) -> np.ndarray:
+    """Return the raw lambda data as (n_t, n_z, n_bands, H, W) float32.
+
+    Single-plane images come back with n_t = n_z = 1.  ZEN *_Unmixing.czi files
+    prepend unmixed component planes before the raw bands; those are skipped.
+    """
+    acq = acq or read_metadata(path)
+    cz = czifile.CziFile(path)
+    arr = np.asarray(cz.asarray()).astype(np.float32)
+    dims = None
+    try:                                     # czifile 2025+: named dimensions
+        img = next(iter(cz.scenes.values()))
+        dims = tuple(img.dims)
+    except Exception:
+        ax = getattr(cz, "axes", None)
+        if ax:
+            dims = tuple(ax)
+    if dims is None or len(dims) != arr.ndim:
+        sq = np.squeeze(arr)
+        if sq.ndim == 3:
+            arr, dims = sq, ("C", "Y", "X")
+        else:
+            raise ValueError(f"{path}: cannot tell the image dimensions (shape {arr.shape})")
+    arr = to_tzcyx(arr, dims, path)
+    n_band, n_comp = len(acq.bands), len(acq.components)
+    nc = arr.shape[2]
+    if nc == n_band:
+        return arr
+    if nc == n_band + n_comp:
+        return arr[:, :, n_comp:]
+    if n_comp and nc == n_comp:
+        raise ValueError(
+            f"{path}: this file stores only the {n_comp} unmixed component planes "
+            f"({', '.join(acq.components)}), not the raw lambda stack. "
+            f"Point the analysis at the matching raw CZI instead.")
+    raise ValueError(
+        f"{path}: {nc} planes does not match {n_band} bands "
+        f"(+{n_comp} components) named in metadata")
+
+
+def to_tzcyx(arr: np.ndarray, dims, path: str = "") -> np.ndarray:
+    """Rearrange an array with named dimensions into (T, Z, C, Y, X); dimensions that
+    are missing get size 1, and any other dimension must have size 1."""
+    dims = list(dims)
+    for i, d in enumerate(dims):
+        if d not in ("T", "Z", "C", "Y", "X") and arr.shape[i] != 1:
+            raise ValueError(f"{path}: dimension {d} has {arr.shape[i]} entries; "
+                             f"only z-stacks and time series are supported")
+    extra = [i for i, d in enumerate(dims) if d not in ("T", "Z", "C", "Y", "X")]
+    if extra:
+        arr = np.squeeze(arr, axis=tuple(extra))
+        dims = [d for d in dims if d in ("T", "Z", "C", "Y", "X")]
+    for d in ("T", "Z", "C", "Y", "X"):
+        if d not in dims:
+            arr = arr[None]
+            dims = [d] + dims
+    return arr.transpose([dims.index(d) for d in ("T", "Z", "C", "Y", "X")])
+
+
 def read_spectral_stack(path: str, acq: "Acquisition | None" = None) -> np.ndarray:
-    """Return the raw lambda stack as (n_bands, H, W) float32.
+    """Return the raw lambda stack of a single-plane image as (n_bands, H, W) float32.
 
     ZEN *_Unmixing.czi files prepend unmixed component planes before the raw bands;
     those are skipped so the returned array always corresponds 1:1 with ``acq.bands``.
+    For z-stacks and time series use ``read_planes``.
     """
     acq = acq or read_metadata(path)
     arr = np.squeeze(czifile.CziFile(path).asarray()).astype(np.float32)
     if arr.ndim != 3:
-        raise ValueError(f"{path}: expected a single-plane channel stack, got shape {arr.shape}")
+        planes = read_planes(path, acq)
+        if planes.shape[0] * planes.shape[1] == 1:
+            return planes[0, 0]
+        raise ValueError(f"{path}: this is a z-stack or time series "
+                         f"({planes.shape[0]} time points x {planes.shape[1]} slices); "
+                         f"a single plane was expected here")
     n_band, n_comp = len(acq.bands), len(acq.components)
     if arr.shape[0] == n_band:
         return arr
@@ -232,11 +325,8 @@ def unmix(stack: np.ndarray, refs: np.ndarray, nonneg: bool = True):
             x0 = np.where(neg1, np.maximum(b0 / a00, 0.0), x0)
         A = np.stack([x0, x1]).astype(np.float32)
     elif nonneg:
-        A = np.zeros((n_comp, X.shape[1]), np.float32)
-        R = refs.T
-        nz = np.flatnonzero(X.any(axis=0))
-        for j in nz:
-            A[:, j] = nnls(R, X[:, j])[0]
+        from .spectra import nnls_pixels      # exact, vectorised for up to 5 components
+        A = nnls_pixels(X, refs)
     else:
         A = np.linalg.lstsq(refs.T, X, rcond=None)[0].astype(np.float32)
 

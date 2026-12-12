@@ -9,7 +9,8 @@ import csv
 import numpy as np
 
 from .references import ReferenceSet
-from .pipeline import Params, prepare_image, finish_image, save_outputs, write_run_settings
+from .pipeline import (Params, prepare_image, finish_image, save_outputs,
+                       write_run_settings, image_units, safe_name)
 
 
 def group_by_prefix(files: list) -> dict:
@@ -121,6 +122,7 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
     conditions = conditions or {}
     thresholds = thresholds or {}
     rows, skipped, warns, outputs, per_obj, used = [], [], [], [], [], []
+    qc_paths = []
     stopped = False
     reviewing_off = False
     rest_clf = None                    # (classifier, cutoff) for 'classifier_rest'
@@ -139,23 +141,58 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
             clf_used.append((rel, c.summary()))
         return clf_saved[key]
 
+    seen_msgs = {}
+
     def _warn(msg):
         warns.append(msg)
         if on_warning:
             on_warning(msg)
 
+    def _image_warn(msg):
+        """Per-image advisories: the same message for many images is reported in full
+        once, then only counted (all are kept in run_settings.txt)."""
+        name_part, _, text = msg.partition(": ")
+        key = text or msg
+        seen_msgs[key] = seen_msgs.get(key, 0) + 1
+        warns.append(msg)
+        if on_warning and seen_msgs[key] == 1:
+            on_warning(msg + ("  (reported once; applies to further images too)"
+                              if text else ""))
+
     for w in refset.check_quality(angle_warn=params.angle_warn_deg,
                                   stale_days=params.stale_days):
         _warn(f"reference set '{refset.name}': {w}")
 
-    for i, f in enumerate(files):
-        if progress:
-            progress(i, len(files), os.path.basename(f))
-        name = os.path.basename(f)
+    controls = None
+    if params.af_source == "controls":
+        from .autofluor import ControlAutofluorescence
+        if not params.af_control_files:
+            raise ValueError("autofluorescence from control images was chosen, but no "
+                             "control images were given")
+        controls = ControlAutofluorescence.from_files(params.af_control_files)
+        _warn(f"autofluorescence spectrum from {controls.describe()}")
+    elif params.af_source == "per_image":
+        _warn("autofluorescence spectrum estimated from each image's own granule pixels")
+
+    # z-stacks analysed slice by slice and time series become several units per file
+    units = []
+    for f in files:
         try:
-            prep = prepare_image(f, refset, params, on_warning=_warn)
-        except Exception as exc:          # refusal or unreadable file
+            units += image_units(f, params)
+        except Exception as exc:
             skipped.append((f, str(exc)))
+            _warn(f"SKIPPED {os.path.basename(f)}: {exc}")
+    n_units = len(units)
+
+    for i, unit in enumerate(units):
+        f, name = unit["path"], unit["label"]
+        if progress:
+            progress(i, n_units, name)
+        try:
+            prep = prepare_image(unit, refset, params, on_warning=_image_warn,
+                                 autofluor_controls=controls)
+        except Exception as exc:          # refusal or unreadable file
+            skipped.append((name, str(exc)))
             _warn(f"SKIPPED {name}: {exc}")
             continue
         roi_t = punc_t = upper = mask = None
@@ -194,7 +231,7 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                                         or use_clf is not None)
                       else "auto")
         elif review is not None and not reviewing_off:
-            decision = review(prep, i, len(files))
+            decision = review(prep, i, n_units)
             act = decision.get("action")
             if act == "stop":
                 stopped = True
@@ -236,7 +273,8 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
             _warn(f"SKIPPED {name}: {exc}")
             continue
         r = res["row"]
-        stem0 = os.path.splitext(name)[0]
+        stem0 = safe_name(os.path.splitext(os.path.basename(f))[0] +
+                          name[len(os.path.basename(f)):])
         mask_rel = ""
         if mask is not None:
             mp = save_outline(mask, outdir, stem0, prep["acq"].pixel_size_nm)
@@ -251,10 +289,12 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                          roi_threshold_auto=r["roi_threshold_auto"],
                          puncta_threshold_auto=r["puncta_threshold_auto"],
                          puncta_k_sigma_effective=r["puncta_k_sigma_effective"]))
-        stem = os.path.splitext(os.path.basename(f))[0]
+        stem = stem0
         res["row"]["condition"] = conditions.get(f, "")
         rows.append(res["row"])
-        outputs += save_outputs(res, os.path.join(outdir, "images"), stem, params)
+        written = save_outputs(res, os.path.join(outdir, "images"), stem, params)
+        outputs += written
+        qc_paths.append(next((w for w in written if w.endswith("_QC.png")), ""))
         if per_object_csv:
             po = res["per_object"]
             for j in range(len(po["area_um2"])):
@@ -262,14 +302,27 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                                     object_id=j + 1,
                                     **{k: float(po[k][j]) for k in po}))
     if progress:
-        progress(len(files), len(files), "stopped" if stopped else "done")
+        progress(n_units, n_units, "stopped" if stopped else "done")
     if stopped:
         _warn(f"run stopped from the threshold review after {len(rows)} image(s); "
               f"outputs cover only those")
 
+    acqs = {}
+    for r in rows:
+        acqs.setdefault((r.get("n_bands"), r.get("unmix_mode"), r.get("bands_used")), []).append(r["file"])
+    if len({(k[0], k[2]) for k in acqs}) > 1:
+        _warn("images in this run were taken (or unmixed) with different bands: "
+              + "; ".join(f"{len(v)} with {k[0]} bands ({k[1]}, {k[2]} used)"
+                          for k, v in acqs.items())
+              + ". Puncta counts, areas and fractions can be compared across them, but "
+                "intensities (signal means, puncta intensities) are on different scales - "
+                "compare intensities only between images taken with the same settings")
+
     if not rows:
         if stopped:
             raise RunStopped("run stopped before any image was analysed")
+        if units and len(skipped) >= n_units:
+            raise RuntimeError("no images could be analysed: " + skipped[0][1])
         raise RuntimeError("no images could be analysed; see warnings for why")
 
     with open(os.path.join(outdir, "thresholds.csv"), "w", newline="") as fh:
@@ -311,12 +364,37 @@ def run_batch(files: list, refset: ReferenceSet, params: Params, outdir: str,
                        [os.path.basename(f) for f in files],
                        {os.path.basename(k): v for k, v in conditions.items()},
                        warns, resid_summary, used)
+    repeated = {k: v for k, v in seen_msgs.items() if v > 1}
+    with open(os.path.join(outdir, "run_settings.txt"), "a") as fh:
+        fh.write("\nUNMIXING\n")
+        fh.write(f"  components     {', '.join(refset.component_names)}; analysed: "
+                 f"{params.analysed_component or refset.signal_name}\n")
+        fh.write(f"  autofluorescence from {params.af_source}"
+                 + (f" ({controls.describe()})" if controls is not None else "") + "\n")
+        modes = {}
+        for r in rows:
+            modes[r.get("unmix_mode", "exact")] = modes.get(r.get("unmix_mode", "exact"), 0) + 1
+        fh.write("  band handling  " + ", ".join(f"{k}: {v} image(s)" for k, v in modes.items())
+                 + "\n")
+        if refset.ranges_source:
+            fh.write(f"  band ranges of the reference set taken from {refset.ranges_source}\n")
+        if repeated:
+            fh.write("  messages repeated for several images:\n")
+            for k, v in repeated.items():
+                fh.write(f"    x{v}: {k}\n")
     if clf_used:
         with open(os.path.join(outdir, "run_settings.txt"), "a") as fh:
             fh.write(f"\nPUNCTA CLASSIFIERS ({len(clf_used)}; only load classifier files you trust)\n")
             for rel, summ in clf_used:
                 fh.write(f"  {rel}: {summ}\n")
 
+    report = ""
+    try:
+        from .report import write_report
+        report = write_report(outdir, rows, qc_paths, refset, params, skipped, warns)
+    except Exception as exc:                 # the report must never sink a finished run
+        warns.append(f"could not write report.html: {exc}")
+
     return {"rows": rows, "skipped": skipped, "warnings": warns,
             "outputs": outputs, "residual_summary": resid_summary, "stopped": stopped,
-            "thresholds": used}
+            "thresholds": used, "report": report}

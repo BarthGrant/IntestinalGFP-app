@@ -1,2 +1,2 @@
 """Intestinal endosomal GFP quantification from spectral CZI images."""
-__version__ = "1.4.1"
+__version__ = "1.5.0"
