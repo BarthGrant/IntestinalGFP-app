@@ -36,6 +36,11 @@ a = Analysis(
         "sklearn.utils._typedefs", "sklearn.utils._heap", "sklearn.utils._sorting",
         "sklearn.utils._vector_sentinel", "sklearn.neighbors._partition_nodes",
         "joblib",
+        # v1.5.0: band conversion, autofluorescence sources, report, presets, Stats window
+        "intestinal_gfp.spectra", "intestinal_gfp.autofluor", "intestinal_gfp.report",
+        "intestinal_gfp.presets", "gfpstats", "gfpstats.data", "gfpstats.stats",
+        "gfpstats.plot", "gfpstats.statsapp", "scipy.stats", "scipy.special",
+        "matplotlib.backends.backend_pdf", "matplotlib.backends.backend_svg",
     ],
     hookspath=[],
     runtime_hooks=[],

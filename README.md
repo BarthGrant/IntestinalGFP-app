@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.4.1
+Version 1.5.0
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against
@@ -60,9 +60,11 @@ The app remembers the last set you used.
 
 **Checks applied on every run**
 
-* **Channel mismatch is refused.** If an image's lambda configuration differs from the
-  reference set's, the spectra do not correspond and that image is skipped with an
-  explanation. This is not overridable — it is not a judgement call.
+* **Different bands are converted, not guessed.** Images taken with the reference set's
+  own bands are unmixed directly. Otherwise the bands the image and the reference share
+  are used, or, if there are too few, the reference spectra are converted to the
+  image's bands (see *Images taken with other bands* below). An image whose bands lie
+  outside what the reference measured is skipped with an explanation.
 * **Setting differences are warned, not refused.** Gain, laser attenuation, pinhole,
   dwell time, bit depth, pixel size and objective are compared and any difference is
   listed item by item, then recorded in `run_settings.txt` as an accepted mismatch.
@@ -91,6 +93,79 @@ between them before anything is saved, and you name the set yourself.
 * **Two genotypes** — supply autofluorescence regions from both and the app reports the
   angle between their spectra. Above 5° it warns that one shared autofluorescence
   reference may not suit both genotypes.
+* **Main signal name and other fluorophores** — name the main signal (e.g. `gfp` or
+  `tagrfp`), and mark regions of **another fluorophore** (e.g. mCherry or tagRFP-t in a
+  double-labelled strain) to make a three- or four-component set. Every pair of spectra
+  must be distinguishable; the smallest angle between any pair is shown.
+* **Older reference sets** — sets made before v1.5 do not record each band's
+  wavelength range. **Add band ranges to an older reference set...** reads them from one
+  of the CZIs the set was measured on. Without them the app learns the ranges from the
+  first image analysed that has the same bands.
+
+---
+
+## Images taken with other bands
+
+A lambda scan on the LSM800 records, for each split position, the light below the split
+on one detector and the light above it on the other. Each band's exact range is stored
+in the CZI. From v1.5 the reference set stores those ranges too, and fits each spectrum
+as a smooth emission curve over wavelength, so it can predict what any other band would
+have recorded. For each image the app chooses, in order:
+
+1. **exact** — the image has the reference's bands: unmixed directly (as before).
+2. **shared** — the image shares enough bands with the reference: only those are used.
+3. **resampled** — otherwise the reference spectra are converted to the image's bands.
+   The two detectors' relative gain is fitted from the image itself when its detector
+   settings differ from the reference's. Bands outside the reference's range are dropped,
+   never extrapolated.
+
+`per_animal.csv` records `unmix_mode`, `bands_used`, `unmix_angle_deg` (smallest angle
+between the spectra on the bands used), `unmix_condition_number` and `detector_ratio`,
+and the report flags converted images. On synthetic tests the converted spectra give the
+same abundances as a reference measured on those bands to within 0.5%. Still, **compare
+intensities only between images taken with the same settings**: counts, areas and
+fractions are comparable across band settings, but absolute intensities depend on band
+widths and detector gains. The app warns when one run mixes band settings.
+
+## Autofluorescence, other fluorophores and z-stacks
+
+The **Unmixing** row under Settings (command line in brackets):
+
+* **analyse** (`--component`) — which signal puncta are measured on: the reference set's
+  main signal, or any other fluorophore in it. The other signals' mean intensities in
+  the intestine are reported as `comp_<name>_mean_in`.
+* **autofluorescence from** (`--af-source`):
+  * *the reference set* — as before.
+  * *control images* (`--af-controls FILES`) — the mean spectrum of the brightest
+    granule pixels in images of animals without the fluorescent protein (e.g. N2) from
+    the same session. Use this when granule autofluorescence varies between sessions.
+    Controls taken with other bands are converted as above.
+  * *each image's own pixels* — the brightest granule pixels with the least signal in
+    each image. Use only where many granules carry little signal; the app needs at least
+    50 such pixels and otherwise falls back to the reference set's spectrum, with a
+    warning. Recorded per image in `autofluor_source`.
+* **z-stacks** (`--z-projection`) — each slice is unmixed, then the unmixed images are
+  combined by **maximum** or **sum** projection, or every slice is analysed separately.
+  Time series are analysed one time point at a time. Rows are named e.g.
+  `Snap-12.czi [t2 z3]`.
+
+## Saved settings, the report and statistics
+
+* **Save settings... / Load settings...** store every analysis setting, the reference
+  set's name, the unmixing choices and the classifier in a small JSON file. Share it so
+  everyone in the lab runs the same analysis; from the command line, `--preset FILE`
+  (options given on the command line override it).
+* **report.html** — written in every results folder: the settings, a per-condition
+  summary, any skipped images and warnings, and every image's QC picture with its key
+  numbers and flags (high residual, converted bands, settings differences, hand-set
+  thresholds). **Open report** opens it after a run.
+* **Open in Stats** opens the IntestinalGFP Stats window (the same program as the
+  separate Stats app) with the results just written.
+* **Check** in the review window's classifier mode estimates how well the classifier
+  generalises: it trains on all but one group of your brush strokes and scores the strokes
+  it did not see, five times over, and reports the percentage of puncta and background
+  pixels classified as you painted them. Below about 80% for either, paint more
+  examples, especially where it disagrees.
 
 ---
 
@@ -240,6 +315,7 @@ unmixed GFP. The radius is recorded in `per_animal.csv` (`background_radius_um`)
 | `thresholds.csv` | for each image: drawn or thresholded region, the thresholds used (lower and upper), how each was set, and the automatic values beside them |
 | `rois/*_outline.tif` | regions drawn by hand, as 8-bit masks |
 | `classifiers/*.joblib` | each puncta classifier version used, with its training pixels |
+| `report.html` | one-page report: settings, summary per condition, warnings, every image's QC picture with its numbers and flags |
 | `run_settings.txt` | version, reference set and its angle/date/sources/acquisition, every parameter, per-condition residual medians, every file analysed, the thresholds used per image, and every accepted settings mismatch |
 
 ### Reading the numbers
@@ -322,6 +398,11 @@ intestinal_gfp/
     review.py               per-image review window: region, thresholds or classifier
     classifier.py           trainable random-forest puncta classifier
     refbuilder.py           'Build reference set' window, FIJI ROI import
+    spectra.py              smooth spectral model, band conversion, exact NNLS
+    autofluor.py            autofluorescence from control images or each image
+    report.py               report.html
+    presets.py              saved settings files
+gfpstats/                   the Stats window (shared with IntestinalGFP-Stats)
 references/                 reference sets (JSON)
 intestinal_gfp.spec         PyInstaller one-folder spec
 build_mac.command           double-click Mac build launcher

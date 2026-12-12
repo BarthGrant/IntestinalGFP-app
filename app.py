@@ -105,6 +105,9 @@ def run_selftest() -> int:
             "intestinal_gfp.core", "intestinal_gfp.references",
             "intestinal_gfp.pipeline", "intestinal_gfp.batch", "intestinal_gfp.shape",
             "intestinal_gfp.review", "intestinal_gfp.classifier",
+            "intestinal_gfp.spectra", "intestinal_gfp.autofluor", "intestinal_gfp.report",
+            "intestinal_gfp.presets", "gfpstats", "gfpstats.data", "gfpstats.stats",
+            "gfpstats.plot", "gfpstats.statsapp", "scipy.stats",
             "sklearn", "sklearn.ensemble", "joblib"]
     for m in mods:
         try:
@@ -228,6 +231,73 @@ def run_selftest() -> int:
         except Exception as exc:
             failures.append(f"puncta classifier: {exc}")
 
+        # v1.5: spectra on other bands, three components, z-stacks, per-image AF, report
+        try:
+            from intestinal_gfp.spectra import SpectralModel, nnls_pixels
+            from intestinal_gfp.core import to_tzcyx
+            from intestinal_gfp.autofluor import estimate_image_autofluorescence
+            wl = np.arange(480, 701, 1.0)
+            dens = np.stack([np.exp(-0.5 * ((wl - c) / w) ** 2) for c, w in
+                             ((560, 60), (510, 12), (585, 15))])        # AF, GFP, RFP
+            def bands(splits, end):
+                rr = [(400.0, s) for s in splits] + [(s, end) for s in splits]
+                return rr, [0] * len(splits) + [1] * len(splits)
+            def measure(rr, det, ratio):
+                g = np.array([1.0 if d == 0 else ratio for d in det])
+                return np.stack([[np.trapezoid(dd[(wl >= a) & (wl <= b)],
+                                               wl[(wl >= a) & (wl <= b)]) if b - a >= 1 else 0
+                                  for a, b in rr] for dd in dens]) * g
+            rA, dA = bands([500, 520, 540, 560, 580, 600], 700)
+            rB, dB = bands([505, 530, 555, 580, 605, 630, 655], 700)
+            model = SpectralModel.fit(["af", "gfp", "rfp"], measure(rA, dA, 0.8), rA, dA)
+            truth, pred = measure(rB, dB, 0.8), model.predict(rB, dB, model.ratio)
+            ok = np.array([b - a >= 1 for a, b in rB]) & model.covered(rB)
+            corr = min(np.corrcoef(truth[i, ok], pred[i, ok])[0, 1] for i in range(3))
+            print(f"  other bands           spectra converted to new bands, r = {corr:.4f} "
+                  f"(ratio {model.ratio:.2f}, true 0.80)")
+            if corr < 0.98 or abs(model.ratio - 0.8) > 0.15:
+                failures.append(f"spectral conversion to other bands poor (r {corr:.3f}, "
+                                f"ratio {model.ratio:.2f})")
+            refs = truth[:, ok]
+            A_true = rng.uniform(0, 5, (3, 500))
+            A = nnls_pixels(refs.T @ A_true, refs)
+            if np.abs(A - A_true).max() > 1e-3:
+                failures.append("three-component unmixing did not recover abundances")
+            else:
+                print("  three components      exact mixtures unmixed (AF + GFP + RFP)")
+            arr = rng.random((2, 3, 4, 5)).astype(np.float32)        # Z C Y X
+            t = to_tzcyx(arr.transpose(1, 0, 2, 3), "CZYX")
+            if t.shape != (1, 2, 3, 4, 5) or not np.allclose(t[0], arr):
+                failures.append(f"z-stack axes read wrong: {t.shape}")
+            else:
+                print("  z-stacks              axes ordered correctly")
+            # per-image autofluorescence: a skewed reference corrected from GFP-free pixels
+            n = 4000
+            ab = np.zeros((2, n)); ab[0] = rng.uniform(0, 1, n) ** 3 * 50
+            ab[1, :400] = rng.uniform(5, 20, 400)
+            X = (ab.T @ truth[:2, ok]).T.reshape(ok.sum(), 40, 100)
+            skew = truth[:2, ok].copy(); skew[0] = skew[0] * np.linspace(0.6, 1.4, ok.sum())
+            af, nused, _ = estimate_image_autofluorescence(X, skew)[:3]
+            ang = np.degrees(np.arccos(np.clip(np.dot(af, truth[0, ok]) / np.linalg.norm(af)
+                                               / np.linalg.norm(truth[0, ok]), -1, 1)))
+            print(f"  per-image autofluor.  estimated from {nused} px, {ang:.1f}° from truth")
+            if ang > 3:
+                failures.append(f"per-image autofluorescence {ang:.1f}° from the truth")
+            import tempfile
+            from intestinal_gfp.report import write_report
+            from intestinal_gfp.presets import save_preset, load_preset
+            from intestinal_gfp.pipeline import Params
+            td = tempfile.mkdtemp()
+            sets = refmod.list_sets(refmod.bundled_folder())
+            rp = write_report(td, [{"file": "a.czi", "condition": "wt", "n_puncta": 3}], [""],
+                              sets[0], Params(), [], [])
+            save_preset(os.path.join(td, "p.json"), Params(puncta_k_sigma=3.3), "x")
+            if load_preset(os.path.join(td, "p.json"))[0]["puncta_k_sigma"] != 3.3:
+                failures.append("settings file did not round-trip")
+            print(f"  report & settings     written ({os.path.getsize(rp)} byte report)")
+        except Exception as exc:
+            failures.append(f"v1.5 checks: {exc}")
+
     if failures:
         print("\nFAILED:")
         for f in failures:
@@ -281,6 +351,22 @@ def main_cli(argv=None) -> int:
     ap.add_argument("--classifier", default=None, metavar="JOBLIB",
                     help="find puncta in every image with a classifier saved by an earlier "
                          "run (classifiers/*.joblib); only use files you trust")
+    ap.add_argument("--component", default="",
+                    help="component analysed for puncta (default: the reference set's main "
+                         "signal, e.g. gfp)")
+    ap.add_argument("--af-source", choices=["reference", "controls", "per_image"],
+                    default="reference",
+                    help="autofluorescence spectrum: the reference set's, from control "
+                         "images (--af-controls), or estimated from each image")
+    ap.add_argument("--af-controls", nargs="+", default=[], metavar="CZI",
+                    help="control images (e.g. N2, no fluorescent protein) for --af-source "
+                         "controls; files or folders")
+    ap.add_argument("--z-projection", choices=["max", "sum", "each"], default="max",
+                    help="z-stacks: maximum or sum projection of the unmixed images, or "
+                         "each slice separately")
+    ap.add_argument("--preset", default=None, metavar="JSON",
+                    help="settings saved from the window (Save settings...); options given "
+                         "on the command line override it")
     a = ap.parse_args(argv)
 
     if a.selftest:
@@ -303,6 +389,12 @@ def main_cli(argv=None) -> int:
               f"(GUI: 'Build reference set').", file=sys.stderr)
         return 2
 
+    preset_params, preset_ref = {}, ""
+    if a.preset:
+        from intestinal_gfp.presets import load_preset
+        preset_params, preset_ref = load_preset(a.preset)
+        if not a.reference_set and preset_ref:
+            a.reference_set = preset_ref
     if a.reference_set:
         if os.path.isfile(a.reference_set):
             refset = refmod.ReferenceSet.load(a.reference_set)
@@ -337,7 +429,7 @@ def main_cli(argv=None) -> int:
     else:
         conds = {}
 
-    params = Params(
+    cli = dict(
         roi_smooth_um=a.roi_smooth_um, roi_dilate_um=a.roi_dilate_um,
         roi_min_area_um2=a.roi_min_area_um2, roi_keep_largest=a.roi_keep_largest,
         puncta_k_sigma=a.puncta_k_sigma, puncta_min_area_um2=a.puncta_min_area_um2,
@@ -347,7 +439,21 @@ def main_cli(argv=None) -> int:
         save_tifs=not a.no_tifs, save_qc=not a.no_qc,
         thresholds_file=os.path.abspath(a.thresholds) if a.thresholds else "",
         background_radius_um=max(a.background_radius_um, 0.0),
-        classifier_file=os.path.abspath(a.classifier) if a.classifier else "")
+        classifier_file=os.path.abspath(a.classifier) if a.classifier else "",
+        analysed_component=a.component, af_source=a.af_source,
+        af_control_files=[os.path.abspath(f) for f in collect_czis(a.af_controls)]
+        if a.af_controls else [],
+        z_projection=a.z_projection)
+    defaults = Params().to_dict()
+    # a preset supplies every value the command line leaves at its default
+    merged = {**defaults, **preset_params}
+    merged.update({k: v for k, v in cli.items() if v != defaults.get(k)})
+    params = Params(**merged)
+    if params.af_source == "controls" and not params.af_control_files:
+        print("ERROR: --af-source controls needs --af-controls", file=sys.stderr)
+        return 2
+    if params.classifier_file and not a.classifier:
+        a.classifier = params.classifier_file
     classifier = None
     if a.classifier:
         from intestinal_gfp.classifier import PunctaClassifier
@@ -370,9 +476,14 @@ def main_cli(argv=None) -> int:
         if i < n:
             print(f"  [{i+1}/{n}] {name}", flush=True)
 
-    res = run_batch(files, refset, params, a.output, conditions=conds,
-                    progress=prog, on_warning=lambda m: print(f"  WARNING: {m}", flush=True),
-                    thresholds=recorded, classifier=classifier)
+    try:
+        res = run_batch(files, refset, params, a.output, conditions=conds,
+                        progress=prog,
+                        on_warning=lambda m: print(f"  WARNING: {m}", flush=True),
+                        thresholds=recorded, classifier=classifier)
+    except RuntimeError as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        return 1
 
     print(f"\nanalysed {len(res['rows'])} images, skipped {len(res['skipped'])}")
     print("median residual fraction inside ROI:")
@@ -381,7 +492,7 @@ def main_cli(argv=None) -> int:
     flagged = [r["file"] for r in res["rows"] if r.get("residual_flag") == "HIGH"]
     if flagged:
         print(f"high-residual images (>1.5x batch median): {', '.join(flagged)}")
-    print(f"\nwrote {a.output}/per_animal.csv and run_settings.txt")
+    print(f"\nwrote {a.output}/per_animal.csv, run_settings.txt and report.html")
     return 0
 
 
@@ -420,7 +531,7 @@ class App:
         ttk.Button(bar, text="Remove selected", command=self.remove_selected).pack(side="left")
         ttk.Button(bar, text="Clear", command=self.clear_files).pack(side="left", padx=4)
         r += 1
-        self.listbox = tk.Listbox(frm, height=9, selectmode="extended", width=96)
+        self.listbox = tk.Listbox(frm, height=7, selectmode="extended", width=96)
         self.listbox.grid(row=r, column=0, columnspan=3, sticky="nsew", **pad)
         frm.rowconfigure(r, weight=1)
         r += 1
@@ -445,7 +556,7 @@ class App:
             names = [s.name for s in self.sets]
             self.ref_combo.current(names.index(last) if last in names else 0)
         r += 1
-        self.ref_info = ttk.Label(frm, text="", foreground="#333")
+        self.ref_info = ttk.Label(frm, text="", foreground="#333", wraplength=900, justify="left")
         self.ref_info.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
         r += 1
         self.ref_folder_lbl = ttk.Label(frm, text="", foreground="#555")
@@ -511,6 +622,43 @@ class App:
         self.classifier_lbl = ttk.Label(clf_row, text="no saved puncta classifier loaded "
                                         "(train one in the review window)", foreground="#555")
         self.classifier_lbl.pack(side="left", padx=6)
+        r += 1
+        mix_row = ttk.Frame(frm)
+        mix_row.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        ttk.Label(mix_row, text="analyse").pack(side="left")
+        self.comp_var = tk.StringVar(value=self.settings.get("analysed_component", ""))
+        self.comp_combo = ttk.Combobox(mix_row, textvariable=self.comp_var, state="readonly",
+                                       width=12)
+        self.comp_combo.pack(side="left", padx=(4, 12))
+        ttk.Label(mix_row, text="autofluorescence from").pack(side="left")
+        self.AF_CHOICES = [("reference", "the reference set"),
+                           ("controls", "control images"),
+                           ("per_image", "each image's own pixels")]
+        self.af_var = tk.StringVar()
+        self.af_combo = ttk.Combobox(mix_row, textvariable=self.af_var, state="readonly",
+                                     width=21, values=[l for _, l in self.AF_CHOICES])
+        self.af_combo.pack(side="left", padx=4)
+        self.af_combo.current([k for k, _ in self.AF_CHOICES].index(
+            self.settings.get("af_source", "reference")
+            if self.settings.get("af_source") in ("reference", "controls", "per_image")
+            else "reference"))
+        self.af_combo.bind("<<ComboboxSelected>>", lambda e: self._af_changed())
+        self.controls = list(self.settings.get("af_control_files", []))
+        self.ctl_btn = ttk.Button(mix_row, text="Control images...",
+                                  command=self.choose_controls)
+        self.ctl_btn.pack(side="left", padx=4)
+        self.ctl_lbl = ttk.Label(mix_row, text="", foreground="#555")
+        self.ctl_lbl.pack(side="left", padx=(2, 12))
+        ttk.Label(mix_row, text="z-stacks").pack(side="left")
+        self.Z_CHOICES = [("max", "maximum projection"), ("sum", "sum projection"),
+                          ("each", "each slice")]
+        self.z_var = tk.StringVar()
+        self.z_combo = ttk.Combobox(mix_row, textvariable=self.z_var, state="readonly",
+                                    width=17, values=[l for _, l in self.Z_CHOICES])
+        self.z_combo.pack(side="left", padx=4)
+        self.z_combo.current([k for k, _ in self.Z_CHOICES].index(
+            self.settings.get("z_projection", "max")
+            if self.settings.get("z_projection") in ("max", "sum", "each") else "max"))
 
         r += 1
         ttk.Separator(frm).grid(row=r, column=0, columnspan=3, sticky="ew", pady=6)
@@ -525,16 +673,34 @@ class App:
             row=r, column=2, sticky="e", **pad)
 
         r += 1
-        self.run_btn = ttk.Button(frm, text="Run analysis", command=self.run)
-        self.run_btn.grid(row=r, column=0, sticky="w", **pad)
+        runbar = ttk.Frame(frm)
+        runbar.grid(row=r, column=0, sticky="w", **pad)
+        self.run_btn = ttk.Button(runbar, text="Run analysis", command=self.run)
+        self.run_btn.pack(side="left")
+        ttk.Button(runbar, text="Save settings...", command=self.save_preset).pack(side="left", padx=(10, 2))
+        ttk.Button(runbar, text="Load settings...", command=self.load_preset).pack(side="left", padx=2)
         self.prog = ttk.Progressbar(frm, mode="determinate")
         self.prog.grid(row=r, column=1, columnspan=2, sticky="ew", **pad)
+        r += 1
+        resbar = ttk.Frame(frm)
+        resbar.grid(row=r, column=0, columnspan=3, sticky="w", **pad)
+        self.report_btn = ttk.Button(resbar, text="Open report", command=self.open_report,
+                                     state="disabled")
+        self.report_btn.pack(side="left")
+        self.stats_btn = ttk.Button(resbar, text="Open in Stats", command=self.open_stats)
+        self.stats_btn.pack(side="left", padx=6)
+        self.res_lbl = ttk.Label(resbar, text="(Stats opens the last results, or any you add)",
+                                 foreground="#555")
+        self.res_lbl.pack(side="left", padx=6)
+        self.last_out = ""
+        self.last_report = ""
         r += 1
         self.log = tk.Text(frm, height=9, width=96, wrap="word")
         self.log.grid(row=r, column=0, columnspan=3, sticky="nsew", **pad)
         frm.rowconfigure(r, weight=1)
 
         self.update_ref_info()
+        self._af_changed()
         self._show_ref_folder()
         if not self.ref_folder_chosen:
             root.after(300, lambda: self.choose_ref_folder(first_run=True))
@@ -649,9 +815,15 @@ class App:
             self.ref_info.config(text="no reference set selected", foreground="#a00")
             return
         age = s.age_days()
-        msg = (f"angle {s.angle_deg:.1f}°   condition number {s.condition_number:.2f}   "
-               f"{len(s.bands)} channels   measured {s.date_measured}"
-               f"{f' ({age} days ago)' if age is not None else ''}")
+        msg = (f"{' + '.join(s.component_names)}   angle {s.angle_deg:.1f}°   condition "
+               f"number {s.condition_number:.2f}   {len(s.bands)} channels"
+               f"{'' if s.band_ranges else ' (band ranges not recorded yet)'}   measured "
+               f"{s.date_measured}{f' ({age} days ago)' if age is not None else ''}")
+        if hasattr(self, "comp_combo"):
+            sig = list(s.signal_names)
+            self.comp_combo.config(values=sig)
+            if self.comp_var.get() not in sig:
+                self.comp_var.set(sig[0])
         warn = s.check_quality(angle_warn=self._f("angle_warn_deg", 38.0),
                                stale_days=int(self._f("stale_days", 90)))
         self.ref_info.config(text=msg + ("    ⚠ " + " ".join(warn) if warn else ""),
@@ -751,6 +923,147 @@ class App:
                                         f"{c.cutoff:.2f}, trained on {len(c.trained_on)} image(s)"
                                         f" (click again to stop using it)")
 
+    # ---------------- unmixing options ---------------- #
+    def _af_key(self):
+        i = self.af_combo.current()
+        return self.AF_CHOICES[max(i, 0)][0]
+
+    def _z_key(self):
+        i = self.z_combo.current()
+        return self.Z_CHOICES[max(i, 0)][0]
+
+    def _af_changed(self):
+        on = self._af_key() == "controls"
+        self.ctl_btn.state(["!disabled"] if on else ["disabled"])
+        if not on:
+            self.ctl_lbl.config(text="")
+        else:
+            self.ctl_lbl.config(text=(f"{len(self.controls)} chosen" if self.controls
+                                      else "choose some (e.g. N2)"))
+
+    def choose_controls(self):
+        """Pick control images (e.g. N2 worms without a fluorescent protein)."""
+        from tkinter import filedialog
+        fs = filedialog.askopenfilenames(
+            title="Choose control images (no fluorescent protein, e.g. N2)",
+            filetypes=[("Carl Zeiss Image", "*.czi")], parent=self.root)
+        if fs:
+            self.controls = collect_czis(list(fs))
+            self._af_changed()
+            self.say(f"autofluorescence control images: "
+                     f"{', '.join(os.path.basename(f) for f in self.controls)}")
+
+    # ---------------- presets ---------------- #
+    def _params(self, outdir_needed=False):
+        return Params(
+            roi_smooth_um=self._f("roi_smooth_um", 2.0),
+            roi_dilate_um=self._f("roi_dilate_um", 1.2),
+            roi_min_area_um2=self._f("roi_min_area_um2", 40.0),
+            roi_keep_largest=self.largest_var.get(),
+            puncta_k_sigma=self._f("puncta_k_sigma", 2.5),
+            puncta_min_area_um2=self._f("puncta_min_area_um2", 0.078),
+            angle_warn_deg=self._f("angle_warn_deg", 38.0),
+            stale_days=int(self._f("stale_days", 90)),
+            strict_settings_match=self.strict_var.get(),
+            shape_factors=self.shape_var.get(),
+            shape_stability=self.stability_var.get(),
+            manual_thresholds=self.manual_var.get(),
+            thresholds_file=self.recorded_path,
+            background_radius_um=max(self._f("background_radius_um", 0.0), 0.0),
+            classifier_file=self.classifier_path,
+            analysed_component=self.comp_var.get(),
+            af_source=self._af_key(),
+            af_control_files=list(self.controls) if self._af_key() == "controls" else [],
+            z_projection=self._z_key())
+
+    def save_preset(self):
+        from tkinter import filedialog, messagebox
+        from intestinal_gfp.presets import save_preset
+        p = filedialog.asksaveasfilename(title="Save analysis settings",
+                                         defaultextension=".json",
+                                         filetypes=[("IntestinalGFP settings", "*.json")],
+                                         initialfile="IntestinalGFP_settings.json",
+                                         parent=self.root)
+        if not p:
+            return
+        s = self.current_set()
+        try:
+            save_preset(p, self._params(), s.name if s else "")
+        except Exception as exc:
+            messagebox.showerror(TITLE, str(exc), parent=self.root)
+            return
+        self.say(f"settings saved to {p} (load them with 'Load settings...', or on the "
+                 f"command line with --preset)")
+
+    def load_preset(self):
+        from tkinter import filedialog, messagebox
+        from intestinal_gfp.presets import load_preset
+        p = filedialog.askopenfilename(title="Load analysis settings",
+                                       filetypes=[("IntestinalGFP settings", "*.json")],
+                                       parent=self.root)
+        if not p:
+            return
+        try:
+            d, ref = load_preset(p)
+        except Exception as exc:
+            messagebox.showerror(TITLE, str(exc), parent=self.root)
+            return
+        for k, v in self.vars.items():
+            if k in d:
+                v.set(str(d[k]))
+        for var, k in ((self.largest_var, "roi_keep_largest"), (self.strict_var,
+                       "strict_settings_match"), (self.shape_var, "shape_factors"),
+                       (self.stability_var, "shape_stability"),
+                       (self.manual_var, "manual_thresholds")):
+            if k in d:
+                var.set(bool(d[k]))
+        notes = []
+        if ref:
+            names = [x.name for x in self.sets]
+            if ref in names:
+                self.ref_combo.current(names.index(ref))
+                self.update_ref_info()
+            else:
+                notes.append(f"reference set '{ref}' is not in {self.ref_folder}")
+        if d.get("analysed_component"):
+            self.comp_var.set(d["analysed_component"])
+        if d.get("af_source") in ("reference", "controls", "per_image"):
+            self.af_combo.current([k for k, _ in self.AF_CHOICES].index(d["af_source"]))
+        self.controls = [f for f in d.get("af_control_files", []) if os.path.exists(f)]
+        if len(self.controls) < len(d.get("af_control_files", [])):
+            notes.append("some control images in the settings file were not found")
+        self._af_changed()
+        if d.get("z_projection") in ("max", "sum", "each"):
+            self.z_combo.current([k for k, _ in self.Z_CHOICES].index(d["z_projection"]))
+        cp = d.get("classifier_file", "")
+        if cp and os.path.exists(cp):
+            from intestinal_gfp.classifier import PunctaClassifier
+            try:
+                self.classifier_path, self.classifier = cp, PunctaClassifier.load(cp)
+                self.classifier_lbl.config(text=f"{os.path.basename(cp)} (from settings)")
+            except Exception as exc:
+                notes.append(f"classifier could not be loaded: {exc}")
+        elif cp:
+            notes.append(f"classifier {cp} not found")
+        self.say(f"settings loaded from {p}" + ("; " + "; ".join(notes) if notes else ""))
+
+    # ---------------- results ---------------- #
+    def open_report(self):
+        import webbrowser
+        if self.last_report and os.path.exists(self.last_report):
+            webbrowser.open("file://" + os.path.abspath(self.last_report))
+
+    def open_stats(self):
+        from tkinter import messagebox
+        try:
+            from gfpstats.statsapp import open_window
+        except Exception as exc:
+            messagebox.showerror(TITLE, f"Stats window unavailable: {exc}", parent=self.root)
+            return
+        folders = [self.last_out] if self.last_out and os.path.exists(
+            os.path.join(self.last_out, "per_animal.csv")) else []
+        open_window(self.root, folders)
+
     def _review_from_worker(self, prep, index, total):
         """Called on the analysis thread: show the review window on the main thread and
         wait for the user's decision."""
@@ -810,22 +1123,11 @@ class App:
                 groups.setdefault(c, []).append(f)
             self.say("conditions: " + ", ".join(f"{k} (n={len(v)})" for k, v in sorted(groups.items())))
 
-        params = Params(
-            roi_smooth_um=self._f("roi_smooth_um", 2.0),
-            roi_dilate_um=self._f("roi_dilate_um", 1.2),
-            roi_min_area_um2=self._f("roi_min_area_um2", 40.0),
-            roi_keep_largest=self.largest_var.get(),
-            puncta_k_sigma=self._f("puncta_k_sigma", 2.5),
-            puncta_min_area_um2=self._f("puncta_min_area_um2", 0.078),
-            angle_warn_deg=self._f("angle_warn_deg", 38.0),
-            stale_days=int(self._f("stale_days", 90)),
-            strict_settings_match=self.strict_var.get(),
-            shape_factors=self.shape_var.get(),
-            shape_stability=self.stability_var.get(),
-            manual_thresholds=self.manual_var.get(),
-            thresholds_file=self.recorded_path,
-            background_radius_um=max(self._f("background_radius_um", 0.0), 0.0),
-            classifier_file=self.classifier_path)
+        params = self._params()
+        if params.af_source == "controls" and not params.af_control_files:
+            messagebox.showerror(TITLE, "Choose control images for the autofluorescence "
+                                 "spectrum, or pick another source.", parent=self.root)
+            return
         self._run_params = params
         self._review_method = None
         # the classifier carried from image to image in the review windows; a loaded one
@@ -854,6 +1156,10 @@ class App:
         save_settings({**self.settings, "last_reference": s.name, "outdir": outdir,
                        **({"ref_folder": self.ref_folder} if self.ref_folder_chosen else {}),
                        "manual_thresholds": self.manual_var.get(),
+                       "analysed_component": params.analysed_component,
+                       "af_source": params.af_source,
+                       "af_control_files": list(self.controls),
+                       "z_projection": params.z_projection,
                        **{k: v.get() for k, v in self.vars.items()}})
 
         self.run_btn.config(state="disabled")
@@ -885,6 +1191,13 @@ class App:
                     self.say(f"puncta found with a classifier in {n_clf} image(s); the "
                              f"classifier(s) are saved in {os.path.join(outdir, 'classifiers')}")
                 self.say(f"wrote {os.path.join(outdir, 'per_animal.csv')}")
+                self.last_out = outdir
+                self.last_report = res.get("report", "")
+                if self.last_report:
+                    self.say(f"report: {self.last_report}")
+                self.root.after(0, lambda: (self.report_btn.state(
+                    ["!disabled"] if self.last_report else ["disabled"]),
+                    self.res_lbl.config(text=f"results: {outdir}")))
             except RunStopped:
                 self.say("run stopped before any image was analysed; nothing written")
             except Exception:
@@ -895,7 +1208,7 @@ class App:
         threading.Thread(target=work, daemon=True).start()
 
     def _progress(self, i, n, name):
-        self.prog.config(value=i)
+        self.prog.config(maximum=max(n, 1), value=i)
         if i < n:
             self.say(f"[{i+1}/{n}] {name}")
 
