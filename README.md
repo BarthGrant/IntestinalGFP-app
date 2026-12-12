@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.4.0
+Version 1.4.1
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against

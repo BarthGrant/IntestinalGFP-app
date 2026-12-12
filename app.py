@@ -939,6 +939,16 @@ def main_gui() -> int:
 
 
 if __name__ == "__main__":
+    # A frozen app that starts worker processes (scikit-learn / joblib can) must
+    # call this first, or a worker re-runs the whole app.
+    import multiprocessing
+    multiprocessing.freeze_support()
     if any(f in sys.argv for f in ("--cli", "--list-references", "--selftest")):
-        sys.exit(main_cli())
+        rc = main_cli()
+        # Command-line runs end here.  Every output file is already written and
+        # closed; exiting directly keeps idle worker threads left by scikit-learn
+        # from holding the process open at shutdown.
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(int(rc or 0))
     sys.exit(main_gui())
