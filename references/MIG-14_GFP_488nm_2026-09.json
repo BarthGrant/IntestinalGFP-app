@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "name": "MIG-14_GFP_488nm_2026-09",
   "date_measured": "2026-09-01",
   "notes": "GFP: brightest 1% of pixels in 4 MIG-14::GFP standards (RT2702), autofluorescence stripped by the non-negativity bound. Autofluorescence: brightest 1% of pixels in 3 N2 standards (no GFP). Reproduces the previously established references at r=0.999 (GFP) / r=0.9999 (autofluorescence).",
@@ -35,6 +35,7 @@
     595,
     595
   ],
+  "signal_name": "gfp",
   "spectra": {
     "gfp": [
       0.018278008996043035,
@@ -69,6 +70,66 @@
       0.043344564735889435
     ]
   },
+  "extra_components": {},
+  "band_ranges": [
+    [
+      400.0,
+      500.0
+    ],
+    [
+      500.0,
+      650.0
+    ],
+    [
+      400.0,
+      515.833333333333
+    ],
+    [
+      515.833333333333,
+      650.0
+    ],
+    [
+      400.0,
+      531.666666666667
+    ],
+    [
+      531.666666666667,
+      650.0
+    ],
+    [
+      400.0,
+      547.5
+    ],
+    [
+      547.5,
+      650.0
+    ],
+    [
+      400.0,
+      563.333333333333
+    ],
+    [
+      563.333333333333,
+      650.0
+    ],
+    [
+      400.0,
+      579.166666666667
+    ],
+    [
+      579.166666666667,
+      650.0
+    ],
+    [
+      400.0,
+      595.0
+    ],
+    [
+      595.0,
+      650.0
+    ]
+  ],
+  "ranges_source": "Snap-2217.czi (RT2732, 2026-09-01, same 14-band settings as the reference images)",
   "angle_deg": 43.525,
   "condition_number": 2.505,
   "acquisition": {
