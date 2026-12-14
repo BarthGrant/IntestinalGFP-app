@@ -384,6 +384,38 @@ def seed_folder(folder: str) -> list:
     return copied
 
 
+def _same_spectra(a: "ReferenceSet", b: "ReferenceSet") -> bool:
+    try:
+        return (tuple(a.bands) == tuple(b.bands)
+                and tuple(a.component_names) == tuple(b.component_names)
+                and np.allclose(a.matrix, b.matrix, rtol=1e-6, atol=1e-9))
+    except Exception:
+        return False
+
+
+def fill_ranges_from_bundled(sets: list) -> list:
+    """A copy of a built-in set saved before v1.5.1 lacks its band ranges. If a built-in
+    set has the same bands and the same spectra, take its ranges (in memory only; the
+    user's file is not changed)."""
+    if all(s.band_ranges for s in sets):
+        return sets
+    try:
+        bundled = [ReferenceSet.load(os.path.join(bundled_folder(), fn))
+                   for fn in sorted(os.listdir(bundled_folder())) if fn.lower().endswith(".json")]
+    except Exception:
+        return sets
+    for s in sets:
+        if s.band_ranges:
+            continue
+        for b in bundled:
+            if b.band_ranges and _same_spectra(s, b):
+                s.band_ranges = tuple(b.band_ranges)
+                s.ranges_source = f"built-in copy of this set ({b.ranges_source})"
+                s._model = None
+                break
+    return sets
+
+
 def list_sets(folder: "str | None" = None) -> list:
     folder = folder or default_folder()
     if not os.path.isdir(folder):
@@ -395,6 +427,7 @@ def list_sets(folder: "str | None" = None) -> list:
                 out.append(ReferenceSet.load(os.path.join(folder, fn)))
             except Exception:
                 continue
+    fill_ranges_from_bundled(out)
     return sorted(out, key=lambda r: r.date_measured, reverse=True)
 
 
