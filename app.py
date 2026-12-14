@@ -1200,6 +1200,10 @@ class App:
                     self.res_lbl.config(text=f"results: {outdir}")))
             except RunStopped:
                 self.say("run stopped before any image was analysed; nothing written")
+            except RuntimeError as exc:          # an explained refusal, not a crash
+                self.say(f"\nNOTHING ANALYSED: {exc}")
+                self.root.after(0, lambda m=str(exc): messagebox.showerror(
+                    TITLE, f"No image could be analysed.\n\n{m}", parent=self.root))
             except Exception:
                 self.say("ERROR:\n" + traceback.format_exc())
             finally:

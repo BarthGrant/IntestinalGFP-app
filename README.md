@@ -1,6 +1,6 @@
 # Intestinal endosomal GFP analyser
 
-Version 1.5.0
+Version 1.5.1
 
 Quantifies a GFP-tagged endosomal protein in the *C. elegans* intestine from spectral
 (lambda-scan) CZI images, by unmixing GFP from gut-granule autofluorescence against
@@ -126,6 +126,17 @@ same abundances as a reference measured on those bands to within 0.5%. Still, **
 intensities only between images taken with the same settings**: counts, areas and
 fractions are comparable across band settings, but absolute intensities depend on band
 widths and detector gains. The app warns when one run mixes band settings.
+
+**Every fluorophore in the image must be in the reference set.** Light from a
+fluorophore the set does not contain is forced into the components it does contain.
+For example, GFP + RFP images (488 + 561 nm) unmixed with the two-component MIG-14::GFP set
+give a GFP image that matches ZEN's three-component GFP (r = 0.93 on Snap-2219), but the
+RFP light ends up in the autofluorescence image, from which the intestine outline is
+drawn. For such images build a reference set with an RFP component, or check the outlines.
+
+The built-in MIG-14::GFP set records its band ranges from v1.5.1 (read from Snap-2217,
+taken with its settings); copies of it saved by earlier versions take them from the
+built-in set automatically.
 
 ## Autofluorescence, other fluorophores and z-stacks
 
