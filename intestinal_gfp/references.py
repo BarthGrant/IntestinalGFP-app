@@ -435,12 +435,28 @@ def list_sets(folder: "str | None" = None) -> list:
 # Building new reference sets
 # --------------------------------------------------------------------------- #
 
+_STACK_CACHE: "dict" = {}
+
+
 def load_projected_stack(path: str) -> np.ndarray:
     """(n_bands, H, W) for drawing regions: a single plane, or the maximum over the
-    slices and time points of a z-stack or time series."""
+    slices and time points of a z-stack or time series.  The last few files read are
+    kept, so the reference-set window can preview a set without re-reading them."""
     from .spectral import read_planes
+    try:
+        st = os.stat(path)
+        key = (os.path.abspath(path), st.st_mtime, st.st_size)
+    except OSError:
+        key = None
+    if key is not None and key in _STACK_CACHE:
+        return _STACK_CACHE[key]
     planes = read_planes(path, read_metadata(path))
-    return planes[0, 0] if planes.shape[0] * planes.shape[1] == 1 else planes.max(axis=(0, 1))
+    out = planes[0, 0] if planes.shape[0] * planes.shape[1] == 1 else planes.max(axis=(0, 1))
+    if key is not None:
+        while len(_STACK_CACHE) >= 12:
+            _STACK_CACHE.pop(next(iter(_STACK_CACHE)))
+        _STACK_CACHE[key] = out
+    return out
 
 
 def spectrum_from_regions(paths_and_masks, normalise: bool = True) -> np.ndarray:
