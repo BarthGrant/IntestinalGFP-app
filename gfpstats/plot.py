@@ -152,13 +152,18 @@ def single_figure(groups, result, metric, style, brackets, mark_flagged, show_p,
 
 
 def summary_figure(dataset, metrics, family, comparisons, style, brackets,
-                   mark_flagged, show_p, exclude_flagged):
+                   mark_flagged, show_p, exclude_flagged, cols=None, width_in=None,
+                   row_in=3.3):
+    """One panel per measure.  ``cols`` and ``width_in`` fit it to a window (the
+    'All measures' view); without them the size suits a saved figure."""
     metrics = [m for m in metrics if m in dataset.metrics()]
     n = len(metrics)
-    cols = min(n, 3) if n > 4 else n
+    if cols is None:
+        cols = min(n, 3) if n > 4 else n
+    cols = max(min(cols, n), 1)
     rows = int(np.ceil(n / cols)) if n else 1
     k = max(len(dataset.conditions()), 2)
-    fig = Figure(figsize=(cols * (1.3 + 0.75 * k), rows * 3.3 + 0.5), dpi=100)
+    fig = Figure(figsize=(width_in or cols * (1.3 + 0.75 * k), rows * row_in + 0.5), dpi=100)
     last = None
     for idx, m in enumerate(metrics):
         ax = fig.add_subplot(rows, cols, idx + 1)

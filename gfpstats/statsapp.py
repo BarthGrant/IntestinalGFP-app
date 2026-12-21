@@ -24,7 +24,9 @@ from gfpstats import stats as S  # noqa: E402
 
 APP_NAME = "IntestinalGFP Stats"
 TITLE = f"{APP_NAME} v{__version__}"
-SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".intestinal_gfp_stats.json")
+SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".intestinalgfp2_stats.json")
+ALL = "__all__"                     # the Measure menu entry that shows every measure
+ALL_LABEL = "All measures (one panel each)"
 
 
 def load_settings() -> dict:
@@ -127,7 +129,7 @@ def run_selftest() -> int:
             os.makedirs(d)
             with open(os.path.join(d, "per_animal.csv"), "w", newline="") as fh:
                 w = csv.writer(fh)
-                w.writerow(["file", "gfp_mean_in", "puncta_per_100um2", "condition",
+                w.writerow(["file", "signal_mean_in", "puncta_per_100um2", "condition",
                             "residual_flag", "acquisition_mismatch"])
                 for i, v in enumerate(vals):
                     w.writerow([f"{name}_{i}.czi", v, v / 2, "", "", ""])
@@ -138,7 +140,7 @@ def run_selftest() -> int:
         if len(ds.animals) != 33 or len(conds) != 3:
             fails.append("folder loading did not find the 3 synthetic conditions")
         ds.order = ["wild type", "mutant", "rescue"]
-        g = [(n, v) for n, v, _, _ in ds.groups("gfp_mean_in")]
+        g = [(n, v) for n, v, _, _ in ds.groups("signal_mean_in")]
         r2 = S.compare(g[:2])
         ref = st.mannwhitneyu(g[0][1], g[1][1], alternative="two-sided").pvalue
         print(f"  Mann-Whitney          p = {r2.pairs[0].p_adj:.3g} (scipy {ref:.3g})")
@@ -153,7 +155,7 @@ def run_selftest() -> int:
         if len(rp.pairs) != 2:
             fails.append("Dunnett comparisons against the control are missing")
         out = os.path.join(tmp, "out")
-        files = export_all(ds, out, ["gfp_mean_in", "puncta_per_100um2"], "nonparametric",
+        files = export_all(ds, out, ["signal_mean_in", "puncta_per_100um2"], "nonparametric",
                            "all", "mean_sem", "significant", "mark", fmt=("png",))
         ok = all(os.path.getsize(f) > 0 for f in files)
         print(f"  figure + tables       {len(files)} files written")
@@ -204,7 +206,8 @@ def main_cli(argv=None) -> int:
     if a.order:
         want = [x.strip() for x in a.order.split(",")]
         ds.order = [c for c in want if c in ds.order] + [c for c in ds.order if c not in want]
-    metrics = a.metrics.split(",") if a.metrics else SUMMARY_METRICS
+    metrics = (a.metrics.split(",") if a.metrics else
+               [m for m in SUMMARY_METRICS if m in ds.metrics()])
     files = export_all(ds, a.output, metrics,
                        "parametric" if a.parametric else "nonparametric",
                        "control" if a.vs_reference else "all", a.style, "significant",
@@ -370,7 +373,7 @@ class App:
         ys.grid(row=0, column=1, sticky="ns")
         xs.grid(row=1, column=0, sticky="ew")
         self.canvas = None
-        self.say("Add one or more IntestinalGFP results folders (or per_animal.csv files) "
+        self.say("Add one or more results folders (or per_animal.csv files) "
                  "to begin.\nEach folder's 'condition' column is used; if it is blank, the "
                  "folder name becomes the condition.")
         root.minsize(1100, 680)
@@ -397,11 +400,17 @@ class App:
     def _add(self, paths):
         from tkinter import messagebox
         added = []
+        n_other = len(self.ds.other_app)
         for p in paths:
             try:
                 added += self.ds.add_path(p)
             except Exception as exc:
                 messagebox.showerror(TITLE, str(exc), parent=self.root)
+        left_out = self.ds.other_app[n_other:]
+        if left_out:
+            messagebox.showinfo(TITLE, "Left out (written by IntestinalGFP, whose measurements "
+                                "differ from this app's):\n\n" + "\n".join(left_out),
+                                parent=self.root)
         if paths and not added:
             messagebox.showinfo(TITLE, "No new per_animal.csv files found there.",
                                 parent=self.root)
@@ -409,7 +418,7 @@ class App:
 
     def add_folder(self):
         from tkinter import filedialog
-        d = filedialog.askdirectory(title="Choose an IntestinalGFP results folder",
+        d = filedialog.askdirectory(title="Choose a results folder",
                                     initialdir=self.settings.get("last_dir",
                                                                  os.path.expanduser("~")),
                                     parent=self.root)
@@ -446,9 +455,12 @@ class App:
             self.cond.selection_set(sel)
         keep = self.current_metric()
         self._metric_keys = self.ds.metrics()
-        self.metric_box.config(values=[label_for(m) for m in self._metric_keys])
         if self._metric_keys:
-            want = keep or self.settings.get("metric", "gfp_mean_in")
+            self._metric_keys = [ALL] + [k for k in self._metric_keys if k != ALL]
+        self.metric_box.config(values=[ALL_LABEL if m == ALL else label_for(m)
+                                       for m in self._metric_keys])
+        if self._metric_keys:
+            want = keep or self.settings.get("metric", ALL)
             self.metric_box.current(self._metric_keys.index(want)
                                     if want in self._metric_keys else 0)
         else:
@@ -493,12 +505,15 @@ class App:
     # ---------------- analysis ---------------- #
     def update(self):
         m = self.current_metric()
-        if self.canvas is not None:
-            self.canvas.get_tk_widget().destroy()
-            self.canvas = None
+        for w in self.plot_frame.winfo_children():
+            w.destroy()
+        self.canvas = None
+        self.all_results = None
         if not m or not self.ds.animals:
             self.result = None
             return
+        if m == ALL:
+            return self._update_all()
         o = self.options()
         self.settings.update(metric=m, family=o["family"], comparisons=o["comparisons"],
                              flagged=o["flagged"], style=o["style"],
@@ -523,6 +538,91 @@ class App:
                               for a in flagged))
         self.say(txt)
 
+    def _update_all(self):
+        """Every measure, one panel each, in a scrolling view; a one-line result per
+        measure below."""
+        tk, ttk = self.tk, self.ttk
+        o = self.options()
+        self.settings.update(metric=ALL, family=o["family"], comparisons=o["comparisons"],
+                             flagged=o["flagged"], style=o["style"],
+                             brackets=o["brackets"], show_p=o["show_p"])
+        save_settings(self.settings)
+        excl = o["flagged"] == "exclude"
+        metrics = [k for k in self._metric_keys if k != ALL]
+        self.root.update_idletasks()
+        wpx = max(self.plot_frame.winfo_width(), 760)
+        cols = 4 if wpx >= 1000 else 3
+        self.fig = self.P.summary_figure(self.ds, metrics, o["family"], o["comparisons"],
+                                         o["style"], o["brackets"], o["flagged"] == "mark",
+                                         o["show_p"], excl, cols=cols,
+                                         width_in=(wpx - 24) / 100.0, row_in=2.9)
+        sc = tk.Canvas(self.plot_frame, highlightthickness=0)
+        ys = ttk.Scrollbar(self.plot_frame, orient="vertical", command=sc.yview)
+        sc.configure(yscrollcommand=ys.set)
+        ys.pack(side="right", fill="y")
+        sc.pack(side="left", fill="both", expand=True)
+        self.canvas = self.Canvas(self.fig, master=sc)
+        self.canvas.draw()
+        w = self.canvas.get_tk_widget()
+        sc.create_window(0, 0, anchor="nw", window=w)
+        fw, fh = (int(v) for v in self.fig.get_size_inches() * self.fig.dpi)
+        sc.configure(scrollregion=(0, 0, fw, fh))
+
+        # scroll by pixels (not tenths of the window), in proportion to the gesture
+        sc.configure(yscrollincrement=1)
+
+        def wheel(e):
+            num, d = getattr(e, "num", 0), int(getattr(e, "delta", 0) or 0)
+            if num in (4, 5):
+                px = -60 if num == 4 else 60
+            elif abs(d) >= 120:                    # a mouse wheel notch (Windows, Tk 9)
+                px = -int(d / 120 * 60)
+            else:                                  # Tk 8.6 on a Mac: small trackpad deltas
+                px = -d * 4
+            if px:
+                sc.yview_scroll(px, "units")
+
+        def touchpad(e):                           # Tk 9 on a Mac: two-finger scroll
+            dy = int(e.delta) & 0xFFFF
+            dy = dy - 0x10000 if dy >= 0x8000 else dy
+            if dy:
+                sc.yview_scroll(-dy, "units")
+        for wid in (sc, w):
+            wid.bind("<MouseWheel>", wheel)
+            wid.bind("<Button-4>", wheel)
+            wid.bind("<Button-5>", wheel)
+            try:
+                wid.bind("<TouchpadScroll>", touchpad)
+            except Exception:
+                pass
+        # text: one line per measure
+        self.all_results = []
+        conds = [self.ds.shown_name(c) for c in self.ds.conditions()]
+        lines = [f"All measures: mean ± SEM (n) per condition, then "
+                 f"{'rank-based' if o['family'] == 'nonparametric' else 'parametric'} tests "
+                 f"({'all pairs' if o['comparisons'] == 'all' else 'each vs ' + (conds[0] if conds else 'reference')}).",
+                 "p-values are corrected across pairs within a measure, not across the "
+                 f"{len(metrics)} measures; choose one measure above for its full report.", ""]
+        for mk in metrics:
+            groups = self.ds.groups(mk, excl)
+            res = S.compare([(g[0], g[1]) for g in groups], o["family"], o["comparisons"])
+            self.all_results.append((mk, res))
+            desc = "   ".join(f"{d['condition']} {d['mean']:.4g} ± {d['sem']:.2g} ({d['n']})"
+                               for d in res.descriptives)
+            if len(res.pairs) == 1:
+                pr = res.pairs[0]
+                pairs = f"p = {S.format_p(pr.p_adj)} {S.stars(pr.p_adj)}"
+            else:
+                pairs = "; ".join(f"{p.b} vs {p.a}: p = {S.format_p(p.p_adj)} {S.stars(p.p_adj)}"
+                                  for p in res.pairs)
+            lines.append(f"{label_for(mk)}:  {pairs or 'no test'}   |   {desc}")
+        sig = [label_for(mk) for mk, res in self.all_results
+               if any(p.p_adj < 0.05 for p in res.pairs)]
+        lines.insert(3, ("p < 0.05 for: " + ", ".join(sig)) if sig else "no measure with p < 0.05")
+        lines.insert(4, "")
+        self.result = None
+        self.say("\n".join(lines))
+
     # ---------------- export ---------------- #
     def save_graph(self):
         from tkinter import filedialog
@@ -530,7 +630,8 @@ class App:
             return
         m = self.current_metric()
         p = filedialog.asksaveasfilename(
-            title="Save graph", defaultextension=".pdf", initialfile=f"{m}.pdf",
+            title="Save graph", defaultextension=".pdf",
+            initialfile=f"{'all_measures' if m == ALL else m}.pdf",
             filetypes=[("PDF (editable text)", "*.pdf"), ("PNG 300 dpi", "*.png"),
                        ("SVG", "*.svg")], parent=self.root)
         if p:
@@ -538,9 +639,22 @@ class App:
 
     def save_stats(self):
         from tkinter import filedialog
+        m = self.current_metric()
+        if m == ALL and self.all_results:
+            p = filedialog.asksaveasfilename(
+                title="Save statistics", defaultextension=".csv",
+                initialfile="all_measures_statistics.csv", filetypes=[("CSV", "*.csv")],
+                parent=self.root)
+            if p:
+                rows = []
+                for mk, res in self.all_results:
+                    rows += S.results_rows(res, mk)
+                write_csv(p, rows)
+                with open(os.path.splitext(p)[0] + ".txt", "w") as fh:
+                    fh.write(self.text.get("1.0", "end"))
+            return
         if self.result is None:
             return
-        m = self.current_metric()
         p = filedialog.asksaveasfilename(
             title="Save statistics", defaultextension=".csv",
             initialfile=f"{m}_statistics.csv", filetypes=[("CSV", "*.csv")],
@@ -623,6 +737,8 @@ def open_window(parent, results_folders=()):
     import tkinter as tk
     win = tk.Toplevel(parent)
     app = App(win)
+    app.settings["metric"] = ALL               # opened from the app: show every measure
+    win.geometry("1500x950")
     if results_folders:
         app._add(list(results_folders))
     return app
