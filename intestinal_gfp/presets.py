@@ -1,4 +1,4 @@
-"""Saved analysis settings ("presets"): every analysis parameter plus the reference set,
+"""Saved analysis settings ("presets"): every analysis parameter (including the PSF file),
 in a small JSON file that the window and the command line can both load, so that a lab
 runs identical analyses."""
 
@@ -9,9 +9,9 @@ import json
 from dataclasses import fields
 
 from . import __version__
-from .pipeline import Params
+from .params import Params
 
-FORMAT = "intestinal_gfp_preset"
+FORMAT = "intestinalgfp2_settings"
 # run-specific choices that do not belong in a preset
 NOT_SAVED = ("thresholds_file",)
 
@@ -32,7 +32,7 @@ def load_preset(path: str) -> "tuple[dict, str]":
     with open(path) as fh:
         d = json.load(fh)
     if d.get("format") != FORMAT:
-        raise ValueError(f"{path} is not an IntestinalGFP settings file")
+        raise ValueError(f"{path} is not an IntestinalGFP 2 settings file")
     known = {f.name for f in fields(Params)}
     params = {k: v for k, v in d.get("params", {}).items() if k in known and k not in NOT_SAVED}
     return params, d.get("reference_set", "")

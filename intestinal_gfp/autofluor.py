@@ -22,7 +22,7 @@ import os
 
 import numpy as np
 
-from .core import read_metadata, read_planes, unmix, spectral_angle
+from .spectral import read_metadata, read_planes, unmix, spectral_angle
 from .references import band_detectors
 
 TOP_FRACTION = 0.01          # brightest pixels of a control image used

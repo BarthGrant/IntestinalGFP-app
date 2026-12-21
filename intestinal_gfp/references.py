@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .core import (Acquisition, BAND_RE, read_metadata, read_spectral_stack,
+from .spectral import (Acquisition, BAND_RE, read_metadata, read_spectral_stack,
                    spectral_angle, condition_number)
 
 SCHEMA_VERSION = 2
@@ -438,7 +438,7 @@ def list_sets(folder: "str | None" = None) -> list:
 def load_projected_stack(path: str) -> np.ndarray:
     """(n_bands, H, W) for drawing regions: a single plane, or the maximum over the
     slices and time points of a z-stack or time series."""
-    from .core import read_planes
+    from .spectral import read_planes
     planes = read_planes(path, read_metadata(path))
     return planes[0, 0] if planes.shape[0] * planes.shape[1] == 1 else planes.max(axis=(0, 1))
 

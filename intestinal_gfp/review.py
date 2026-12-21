@@ -1,6 +1,6 @@
 """Per-image review: set the region of interest and find the puncta by hand.
 
-The analysis worker unmixes an image, then this window shows the GFP image (right)
+The analysis worker prepares an image (unmixed or deconvolved), then this window shows the signal image (right)
 and the smoothed autofluorescence image (left).  The user
 
   1. sets the region of interest (the intestine outline) in one of two ways:
@@ -87,7 +87,16 @@ class ThresholdReview:
         self.prep, self.params, self.done = prep, params, done
         self.session = session if session is not None else {}
         self.finished = False
-        self.name = os.path.basename(prep["path"])
+        self.name = prep.get("label") or os.path.basename(prep["path"])
+        # tissue-general use: the region is always drawn; a DAPI channel may exclude
+        # autofluorescent gut granules from it
+        self.draw_only = bool(prep.get("draw_only"))
+        self.sig_name = prep.get("signal_name") or "GFP"
+        self.exclude_fn = prep.get("exclude_fn")
+        self._excl, self._excl_key = None, None
+        if self.draw_only:
+            start_mode = "drawn"
+        of_total = f" of {total}" if total else ""
         acq = prep["acq"]
         self.px_nm = acq.pixel_size_nm
         self.px_um2 = (acq.pixel_size_nm / 1000.0) ** 2
@@ -110,34 +119,72 @@ class ThresholdReview:
         self._artists = []
 
         win = self.win = tk.Toplevel(parent)
-        win.title(f"Region and puncta - image {index + 1} of {total}: {self.name}")
+        win.title(f"Region and puncta - image {index + 1}{of_total}: {self.name}")
         win.transient(parent)
         win.protocol("WM_DELETE_WINDOW", self._ask_stop)
 
         head = ttk.Frame(win, padding=(10, 8, 10, 0))
         head.pack(fill="x")
-        ttk.Label(head, text=f"Image {index + 1} of {total}:  {self.name}",
+        ttk.Label(head, text=f"Image {index + 1}{of_total}:  {self.name}",
                   font=("", 12, "bold")).pack(side="left")
-        ttk.Label(head, text="   1. region   2. puncta   3. Accept",
+        ttk.Label(head, text="   0. view   1. region   2. puncta   3. Accept",
                   foreground="#555").pack(side="left")
+        qc = prep.get("qc") or []
+        if qc:
+            bad = any(v == "bad" for _, v in qc)
+            ttk.Label(win, text=("Check this image: " if bad else "Note: ") +
+                      "; ".join(t for t, _ in qc) + (" - consider 'Exclude image...'"
+                                                     if bad else ""),
+                      foreground="#b00020" if bad else "#8a5a00", wraplength=1000,
+                      padding=(10, 2, 10, 0)).pack(fill="x")
+        self._auto_mask = None            # the last automatic outline, if one was made
+        self._auto_used = False
+
+        # ---------------- view: centre on the cell, zoom, brightness ---------------- #
+        # set once, then kept for the following images (and runs) until changed
+        self.H, self.W = prep["gfp"].shape[:2]
+        prev = self.session.get("view")
+        self.first_view = not (prev and prev.get("set"))
+        vw = ttk.Frame(win, padding=(10, 6, 10, 0))
+        vw.pack(fill="x")
+        ttk.Label(vw, text="0. View:", font=("", 11, "bold")).pack(side="left")
+        ttk.Button(vw, text="−", width=2, command=lambda: self._zoom_by(1 / 1.5)).pack(side="left", padx=(6, 0))
+        self.zoom_txt = tk.StringVar(value="whole image")
+        ttk.Label(vw, textvariable=self.zoom_txt, width=11, anchor="center").pack(side="left")
+        ttk.Button(vw, text="+", width=2, command=lambda: self._zoom_by(1.5)).pack(side="left")
+        ttk.Button(vw, text="Whole image", command=lambda: self._apply_view(1.0, self.W / 2, self.H / 2)
+                   ).pack(side="left", padx=6)
+        ttk.Label(vw, text="   puncta brightness: dimmer").pack(side="left")
+        self.bright = tk.DoubleVar(value=float(prev.get("bright", 5.0)) if prev else 5.0)
+        ttk.Scale(vw, from_=7, to=0, variable=self.bright, orient="horizontal", length=140,
+                  command=lambda v: self._brightness()).pack(side="left", padx=4)
+        ttk.Label(vw, text="brighter").pack(side="left")
+        self.viewset_btn = ttk.Button(vw, text="View set → draw the outline", command=self._view_set)
+        self.viewset_btn.pack(side="left", padx=12)
 
         # ---------------- region controls ---------------- #
         reg = ttk.Frame(win, padding=(10, 6, 10, 0))
         reg.pack(fill="x")
         ttk.Label(reg, text="1. Region:", font=("", 11, "bold")).pack(side="left")
         self.mode = tk.StringVar(value=start_mode)
-        ttk.Radiobutton(reg, text="Draw on GFP", variable=self.mode,
-                        value="drawn", command=self._mode_changed).pack(side="left", padx=6)
-        ttk.Radiobutton(reg, text="Threshold autofluorescence", variable=self.mode,
-                        value="threshold", command=self._mode_changed).pack(side="left")
+        ttk.Radiobutton(reg, text=f"Draw on {self.sig_name}" if not self.draw_only
+                        else f"Draw the outline on the {self.sig_name} image (right)",
+                        variable=self.mode, value="drawn",
+                        command=self._mode_changed).pack(side="left", padx=6)
+        if not self.draw_only:
+            ttk.Radiobutton(reg, text="Threshold autofluorescence", variable=self.mode,
+                            value="threshold", command=self._mode_changed).pack(side="left")
         ttk.Separator(reg, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Label(reg, text="Pen:").pack(side="left")
-        self.tool = tk.StringVar(value="draw" if start_mode == "drawn" else "off")
-        for val, lab in (("draw", "Draw"), ("add", "Add"), ("erase", "Erase"),
-                         ("off", "Off")):
+        self.tool = tk.StringVar(value="centre")
+        for val, lab in (("centre", "Centre"), ("draw", "Draw"), ("add", "Add"),
+                         ("erase", "Erase"), ("off", "Off")):
             ttk.Radiobutton(reg, text=lab, variable=self.tool, value=val,
                             command=self._tool_changed).pack(side="left", padx=3)
         ttk.Button(reg, text="Clear drawing", command=self._clear).pack(side="left", padx=8)
+        if self.draw_only:
+            ttk.Button(reg, text="Auto outline", command=lambda: self._auto_outline(True)
+                       ).pack(side="left", padx=2)
         self.pen_note = ttk.Label(win, text="", foreground="#555", padding=(10, 2, 10, 0))
         self.pen_note.pack(fill="x")
 
@@ -150,11 +197,13 @@ class ThresholdReview:
             ax.set_yticks([])
         lo, hi = np.percentile(self.sm_af, [1, 99.5])
         self.ax1.imshow(self.sm_af, cmap="gray", vmin=lo, vmax=hi, interpolation="nearest")
-        self.ax1.set_title("Autofluorescence (smoothed)", fontsize=10)
+        self.ax1.set_title(prep.get("left_title", "Autofluorescence (smoothed)"), fontsize=10)
         self.g_lo = float(np.percentile(self.gfp, 1))
         self.g_pcts = np.percentile(self.gfp, [90, 95, 98, 99, 99.5, 99.8, 99.95, 100])
+        b0 = int(round(self.bright.get()))
         self.gfp_im = self.ax2.imshow(self.gfp, cmap="gray", vmin=self.g_lo,
-                                      vmax=float(self.g_pcts[5]), interpolation="nearest")
+                                      vmax=float(self.g_pcts[min(max(b0, 0), 7)]),
+                                      interpolation="nearest")
         self.stroke_im = self.ax2.imshow(np.zeros(self.gfp.shape + (4,), np.float32),
                                          interpolation="nearest")
         self.showprob_var = tk.BooleanVar(value=False)
@@ -164,11 +213,6 @@ class ThresholdReview:
         tb = ttk.Frame(win)
         tb.pack(fill="x", padx=10)
         # display controls first, so the toolbar cannot squeeze them out
-        ttk.Label(tb, text="dimmer").pack(side="right", padx=2)
-        self.bright = tk.DoubleVar(value=5.0)
-        ttk.Scale(tb, from_=0, to=7, variable=self.bright, orient="horizontal", length=120,
-                  command=lambda v: self._brightness()).pack(side="right")
-        ttk.Label(tb, text="GFP display: brighter").pack(side="right", padx=(12, 2))
         self.fill_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(tb, text="Highlight puncta", variable=self.fill_var,
                         command=self._schedule).pack(side="right", padx=(12, 0))
@@ -185,6 +229,18 @@ class ThresholdReview:
         self.canvas.mpl_connect("button_press_event", self._paint_press)
         self.canvas.mpl_connect("motion_notify_event", self._paint_move)
         self.canvas.mpl_connect("button_release_event", self._paint_release)
+        self.canvas.mpl_connect("scroll_event", self._scroll)
+        try:    # Tk 9 (Mac builds): the trackpad sends TouchpadScroll, not MouseWheel
+            self.canvas.get_tk_widget().bind("<TouchpadScroll>", self._touchpad_zoom)
+        except Exception:
+            pass
+        self._applying_view = False
+        self.ax1.callbacks.connect("xlim_changed", self._view_changed)
+        self.ax1.callbacks.connect("ylim_changed", self._view_changed)
+        for k in ("<plus>", "<equal>", "<KP_Add>"):
+            win.bind(k, lambda e: self._zoom_by(1.5))
+        for k in ("<minus>", "<KP_Subtract>"):
+            win.bind(k, lambda e: self._zoom_by(1 / 1.5))
 
         cw = self.canvas.get_tk_widget()
         bar = ttk.Frame(win, padding=(10, 8))
@@ -195,10 +251,16 @@ class ThresholdReview:
 
         # region threshold slider: range of the smoothed autofluorescence
         a_lo, a_hi = (float(v) for v in np.percentile(self.sm_af, [0.5, 99.9]))
-        a_lo, a_hi = min(a_lo, self.roi_auto_thr), max(a_hi, self.roi_auto_thr)
+        if np.isfinite(self.roi_auto_thr):
+            a_lo, a_hi = min(a_lo, self.roi_auto_thr), max(a_hi, self.roi_auto_thr)
+        else:
+            self.roi_auto_thr = a_lo
+        if not a_hi > a_lo:
+            a_hi = a_lo + 1.0
         self.roi_var = tk.DoubleVar(value=self.roi_auto_thr)
         self.roi_txt = tk.StringVar()
-        self.roi_widgets = self._row(ctl, 0, "Region threshold", self.roi_var, a_lo, a_hi,
+        rparent = ttk.Frame(ctl) if self.draw_only else ctl    # hidden when drawing only
+        self.roi_widgets = self._row(rparent, 0, "Region threshold", self.roi_var, a_lo, a_hi,
                                      self.roi_txt, self._roi_moved, "Automatic (Otsu)",
                                      self._roi_auto)
         self.roi_info = ttk.Label(ctl, text="", foreground="#333")
@@ -264,21 +326,28 @@ class ThresholdReview:
         self.p_info.grid(row=4, column=1, columnspan=3, sticky="w")
 
         ttk.Button(bar, text="Stop run", command=self._ask_stop).pack(side="left")
-        ttk.Button(bar, text="Skip this image",
-                   command=lambda: self._finish({"action": "skip"})).pack(side="left", padx=6)
+        ttk.Button(bar, text="Exclude image...", command=self._exclude).pack(side="left", padx=6)
         ttk.Button(bar, text="Accept  ⏎", command=self._accept).pack(side="right")
         self.auto_btn = ttk.Button(bar, text="Automatic for all remaining",
                                    command=lambda: self._finish({"action": "auto_rest"}))
-        self.auto_btn.pack(side="right", padx=6)
+        if not self.draw_only:
+            self.auto_btn.pack(side="right", padx=6)
         self.clfrest_btn = ttk.Button(bar, text="Classifier for all remaining",
                                       command=self._classifier_rest)
-        self.clfrest_btn.pack(side="right", padx=6)
+        if not self.draw_only:
+            self.clfrest_btn.pack(side="right", padx=6)
         win.bind("<Return>", lambda e: self._accept())
 
         self._mode_changed(redraw=False)
         self._method_changed(redraw=False)
+        self.tool.set("centre")
         self._tool_changed()
         self._redraw()
+        if prev:                                  # the zoom and place of the last image
+            c = prev.get("centre", (0.5, 0.5))
+            self._apply_view(float(prev.get("zoom", 1.0)), c[0] * self.W, c[1] * self.H)
+        if self.draw_only and getattr(params, "auto_outline", False):
+            self._auto_outline(False)
         # fit the screen: the figure shrinks with the window
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
         w, h = min(1150, sw - 60), min(940, sh - 90)
@@ -311,7 +380,7 @@ class ThresholdReview:
         moved()
 
     def _gfp_title(self):
-        t = "GFP (background subtracted)" if self.bg_sub else "GFP"
+        t = f"{self.sig_name} (background subtracted)" if self.bg_sub else self.sig_name
         if self.showprob_var.get():
             t = "Puncta probability (classifier)"
         self.ax2.set_title(f"{t}: draw / paint here; puncta in magenta", fontsize=10)
@@ -357,7 +426,14 @@ class ThresholdReview:
                 self.toolbar.zoom()
             else:
                 self.toolbar.pan()
-        notes = {"draw": "drag on the GFP image to outline the region (replaces any drawing)",
+        z = self.session.get("view", {}).get("zoom", 1.0)
+        notes = {"centre": ("click the cell of interest to centre and zoom in; adjust zoom (+ / −, "
+                            "mouse wheel) and brightness, then 'View set'. Kept for the next images."
+                            if self.first_view else
+                            f"click the cell of interest to centre it (zoom ×{z:.1f} and "
+                            f"brightness kept from the last image), then draw - or press "
+                            f"'View set' if it is already centred"),
+                 "draw": "drag on the GFP image to outline the region (replaces any drawing)",
                  "add": "drag to add an area to the region",
                  "erase": "drag to cut an area out of the region",
                  "puncta": "paint over a few GFP puncta (green); include dim ones you want "
@@ -365,7 +441,7 @@ class ThresholdReview:
                  "bg": "paint over background inside the region (blue), including haze and "
                        "spots you do NOT want counted",
                  "off": "pen off: use the magnifier or hand to zoom and pan"}
-        self.pen_note.config(text=notes[t])
+        self.pen_note.config(text=notes[t].replace("GFP", self.sig_name))
 
     def _on_lasso(self, verts):
         t = self.tool.get()
@@ -399,13 +475,192 @@ class ThresholdReview:
             return
         i = int(round(self.bright.get()))
         self.gfp_im.set_clim(self.g_lo, float(self.g_pcts[min(max(i, 0), 7)]))
+        self.session.setdefault("view", {})["bright"] = float(self.bright.get())
         self.canvas.draw_idle()
+
+    # ---------------- view: zoom and centre ---------------- #
+    def _apply_view(self, zoom, cx, cy):
+        """Show the image at ``zoom`` (1 = whole image) centred on (cx, cy) pixels."""
+        zoom = float(min(max(zoom, 1.0), 40.0))
+        w, h = self.W / zoom, self.H / zoom
+        cx = min(max(cx, w / 2 - 0.5), self.W - 0.5 - w / 2)
+        cy = min(max(cy, h / 2 - 0.5), self.H - 0.5 - h / 2)
+        self._applying_view = True
+        try:
+            self.ax1.set_xlim(cx - w / 2, cx + w / 2)
+            self.ax1.set_ylim(cy + h / 2, cy - h / 2)          # image rows run downwards
+        finally:
+            self._applying_view = False
+        self._store_view()
+        self.canvas.draw_idle()
+
+    def _store_view(self):
+        x0, x1 = self.ax1.get_xlim()
+        y0, y1 = self.ax1.get_ylim()
+        w = abs(x1 - x0)
+        zoom = max(self.W / w, 1.0) if w else 1.0
+        v = self.session.setdefault("view", {})
+        v.update(zoom=zoom, centre=(((x0 + x1) / 2 + 0.5) / self.W, ((y0 + y1) / 2 + 0.5) / self.H),
+                 bright=float(self.bright.get()))
+        self.zoom_txt.set("whole image" if zoom < 1.05 else f"zoom ×{zoom:.1f}")
+
+    def _view_changed(self, ax):
+        """Zoom or pan with the toolbar (magnifier, hand) is kept too."""
+        if not self._applying_view:
+            self._store_view()
+
+    def _zoom_by(self, f):
+        x0, x1 = self.ax1.get_xlim()
+        y0, y1 = self.ax1.get_ylim()
+        z = self.session.get("view", {}).get("zoom", 1.0)
+        self._apply_view(z * f, (x0 + x1) / 2, (y0 + y1) / 2)
+
+    def _scroll(self, ev, f=None):
+        """Mouse wheel (or trackpad): zoom about the pointer, in proportion to how far
+        it was turned, so small trackpad movements zoom smoothly."""
+        if ev.inaxes not in (self.ax1, self.ax2) or ev.xdata is None:
+            return
+        if f is None:
+            step = float(getattr(ev, "step", 0) or (1 if ev.button == "up" else -1))
+            f = 1.25 ** max(-1.0, min(1.0, step))
+        x0, x1 = self.ax1.get_xlim()
+        y0, y1 = self.ax1.get_ylim()
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        z = self.session.get("view", {}).get("zoom", 1.0)
+        nz = min(max(z * f, 1.0), 40.0)
+        k = z / nz                                  # keep the point under the pointer still
+        self._apply_view(nz, ev.xdata + (cx - ev.xdata) * k, ev.ydata + (cy - ev.ydata) * k)
+
+    def _touchpad_zoom(self, e):
+        dy = int(e.delta) & 0xFFFF
+        dy = dy - 0x10000 if dy >= 0x8000 else dy
+        if not dy:
+            return
+        w = self.canvas.get_tk_widget()
+        try:
+            x, y = self.canvas._event_mpl_coords(e)
+        except Exception:
+            r = self.fig.dpi / 72.0 if hasattr(self, "fig") else 1.0
+            x, y = e.x * r, (w.winfo_height() - e.y) * r
+        for ax in (self.ax1, self.ax2):
+            if ax.bbox.contains(x, y):
+                xd, yd = ax.transData.inverted().transform((x, y))
+                fake = type("E", (), {"inaxes": ax, "xdata": xd, "ydata": yd})()
+                self._scroll(fake, 1.006 ** max(-40, min(40, dy)))
+                break
+
+    def _drawn_is_auto(self) -> bool:
+        return self._auto_mask is not None and np.array_equal(self.drawn, self._auto_mask)
+
+    def _auto_outline(self, by_button: bool, near=None):
+        """Outline the cell body automatically: near ``near`` (row, col), else near the
+        centre of a zoomed view, else the brightest cell body in the image."""
+        from tkinter import messagebox
+        from .autooutline import auto_outline
+        if near is None:
+            v = self.session.get("view", {})
+            if v.get("zoom", 1.0) > 1.05:
+                x0, x1 = self.ax1.get_xlim()
+                y0, y1 = self.ax1.get_ylim()
+                near = ((y0 + y1) / 2, (x0 + x1) / 2)
+        if self.drawn.any() and not self._drawn_is_auto() and by_button:
+            if not messagebox.askyesno("Auto outline", "Replace the outline drawn so far "
+                                       "with an automatic one?", parent=self.win):
+                return
+        try:
+            m, seed = auto_outline(self.prep["gfp"], self.px_nm / 1000.0, near=near,
+                                   width_um=float(getattr(self.params, "auto_outline_width_um", 1.6)))
+        except Exception as exc:
+            self.pen_note.config(text=f"automatic outline failed: {exc}")
+            return
+        if not m.any():
+            self.pen_note.config(text="no cell body found here; click the cell (Centre) and "
+                                      "try again, or draw the outline")
+            return
+        self.drawn, self._auto_mask, self._auto_used = m, m.copy(), True
+        if self.mode.get() != "drawn":
+            self.mode.set("drawn")
+            self._mode_changed(redraw=False)
+        if self.session.get("view", {}).get("zoom", 1.0) < 1.05:
+            self._apply_view(3.0, float(seed[1]), float(seed[0]))
+        self._schedule()
+        if by_button or not self.first_view:
+            self.tool.set("add")
+            self._tool_changed()
+        self.pen_note.config(text="automatic outline: check it against the cell - "
+                                  "Add / Erase to correct it, or Clear and draw your own - then "
+                                  "Accept")
+
+    def _exclude(self):
+        """Leave this image out, with a reason that is recorded with the results."""
+        tk, ttk = self.tk, self.ttk
+        d = tk.Toplevel(self.win)
+        d.title("Exclude image")
+        d.transient(self.win)
+        f = ttk.Frame(d, padding=12)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, text=f"Leave {self.name} out of the results because:").pack(anchor="w")
+        why = tk.StringVar(value="out of focus or blurred")
+        for r in ("out of focus or blurred", "damaged, dying or abnormal cell",
+                  "wrong cell or tissue / cell not in the field", "saturated",
+                  "too dim", "animal moved"):
+            ttk.Radiobutton(f, text=r, variable=why, value=r).pack(anchor="w")
+        orow = ttk.Frame(f)
+        orow.pack(anchor="w", pady=(4, 0))
+        ttk.Radiobutton(orow, text="other:", variable=why, value="__other").pack(side="left")
+        other = tk.StringVar()
+        ent = ttk.Entry(orow, textvariable=other, width=34)
+        ent.pack(side="left", padx=4)
+        ent.bind("<FocusIn>", lambda e: why.set("__other"))
+        b = ttk.Frame(f)
+        b.pack(fill="x", pady=(10, 0))
+
+        def ok():
+            r = other.get().strip() if why.get() == "__other" else why.get()
+            if not r:
+                ent.focus_set()
+                return
+            d.grab_release()
+            d.destroy()
+            self._finish({"action": "skip", "reason": r})
+        ttk.Button(b, text="Cancel", command=lambda: (d.grab_release(), d.destroy())).pack(side="right")
+        ttk.Button(b, text="Exclude", command=ok).pack(side="right", padx=6)
+        d.bind("<Return>", lambda e: ok())
+        d.bind("<Escape>", lambda e: (d.grab_release(), d.destroy()))
+        d.update_idletasks()
+        d.geometry(f"+{self.win.winfo_rootx() + 200}+{self.win.winfo_rooty() + 150}")
+        d.grab_set()
+
+    def _view_set(self):
+        """The view is chosen: keep it for the next images, and start the outline."""
+        self.session.setdefault("view", {})["set"] = True
+        self._store_view()
+        self.first_view = False
+        if self.mode.get() == "drawn":
+            self.tool.set("add" if self.drawn.any() else "draw")
+        elif self.method.get() == "classifier":
+            self.tool.set("puncta")
+        else:
+            self.tool.set("off")
+        self._tool_changed()
 
     # ---------------- painting classifier strokes ---------------- #
     def _paint_value(self):
         return {"puncta": 2, "bg": 1}.get(self.tool.get(), 0)
 
     def _paint_press(self, ev):
+        if (self.tool.get() == "centre" and ev.button == 1 and not self.toolbar.mode
+                and ev.inaxes in (self.ax1, self.ax2) and ev.xdata is not None):
+            z = self.session.get("view", {}).get("zoom", 1.0)
+            if z < 1.05:
+                z = 3.0                            # first click on a whole image: zoom in
+            self._apply_view(z, ev.xdata, ev.ydata)
+            if (self.draw_only and getattr(self.params, "auto_outline", False)
+                    and (not self.drawn.any() or self._drawn_is_auto())):
+                self._auto_outline(False, near=(ev.ydata, ev.xdata))
+            if not self.first_view:                # zoom already chosen: on to drawing
+                self._view_set()
+            return
         if (self._paint_value() and ev.inaxes is self.ax2 and ev.button == 1
                 and not self.toolbar.mode and ev.xdata is not None):
             self._painting = True
@@ -613,6 +868,13 @@ class ThresholdReview:
     # ---------------- drawing the overlays ---------------- #
     def _current_roi(self):
         if self.mode.get() == "drawn":
+            if self.exclude_fn is not None and self.drawn.any():
+                key = (int(self.drawn.sum()), hash(np.packbits(self.drawn).tobytes()))
+                if key != self._excl_key:
+                    self._excl = self.exclude_fn(self.drawn)
+                    self._excl_key = key
+                return self.drawn & ~self._excl
+            self._excl = None
             return self.drawn
         p = self.params
         return intestine_mask_at(self.sm_af, float(self.roi_var.get()), self.px_nm,
@@ -667,16 +929,40 @@ class ThresholdReview:
             fg = remove_small(fg, self.min_px)
             n_obj = int(ndi.label(fg)[1])
 
+        # as in the analysis: anything touching an excluded gut granule is that granule
+        # exactly as the analysis does it: objects found (and split) in the whole
+        # outline, then every object touching an excluded gut granule dropped
+        if self._excl is not None and self._excl.any() and self.mode.get() == "drawn":
+            from .core import segment_puncta
+            if use_clf:
+                lab = (c.segment(self.gfp, roi, self.px_nm, float(self.cut_var.get()),
+                                 min_area_um2=self.params.puncta_min_area_um2,
+                                 smooth_px=self.params.puncta_smooth_px, prob=prob)
+                       if fg.any() else np.zeros(fg.shape, np.int32))
+            else:
+                lab, _ = segment_puncta(self.gfp, self.drawn, self.px_nm,
+                                        k_sigma=self.params.puncta_k_sigma,
+                                        min_area_um2=self.params.puncta_min_area_um2,
+                                        smooth_px=self.params.puncta_smooth_px,
+                                        threshold=float(self.p_var.get()), upper=upper)
+            touch = np.unique(lab[ndi.binary_dilation(self._excl) & (lab > 0)])
+            keep = (lab > 0) & ~np.isin(lab, touch)
+            fg = keep
+            n_obj = int(np.unique(lab[keep]).size)
         for art in self._artists:
             try:
                 art.remove()
             except Exception:
                 pass
         self._artists = []
-        if roi.any():
+        outline = self.drawn if (self.mode.get() == "drawn") else roi
+        if outline.any():
             for ax, lw in ((self.ax1, 1.6), (self.ax2, 1.2)):
-                self._artists.append(ax.contour(roi, levels=[0.5], colors=ROI_COLOUR,
+                self._artists.append(ax.contour(outline, levels=[0.5], colors=ROI_COLOUR,
                                                 linewidths=lw, linestyles=":"))
+        if self._excl is not None and self._excl.any() and self.mode.get() == "drawn":
+            self._artists.append(self.ax1.contour(self._excl, levels=[0.5], colors="#f59f00",
+                                                  linewidths=0.7))
         if fg.any():
             if self.fill_var.get() and not self.showprob_var.get():
                 rgba = np.zeros(fg.shape + (4,), np.float32)
@@ -686,13 +972,19 @@ class ThresholdReview:
                                                   linewidths=0.8))
         self.canvas.draw_idle()
 
-        area = roi.sum() * self.px_um2
+        area = self.drawn.sum() * self.px_um2 if self.mode.get() == "drawn" else roi.sum() * self.px_um2
         if self.mode.get() == "drawn":
-            how = "drawn by hand" if roi.any() else "nothing drawn yet: drag on the GFP image"
+            how = (("automatic outline" if self._drawn_is_auto() else "automatic outline, corrected"
+                    if self._auto_used else "drawn by hand") if self.drawn.any()
+                   else f"nothing drawn yet: drag on the {self.sig_name} image")
+            if self._excl is not None and self.drawn.any():
+                how += (f"; gut granules (orange, left) excluded: "
+                        f"{self._excl.sum() / max(self.drawn.sum(), 1) * 100:.0f}% of it")
         else:
             how = ("threshold automatic" if np.isclose(self.roi_var.get(), self.roi_auto_thr)
                    else f"threshold set by hand (automatic {self.roi_auto_thr:.4g})")
-        self.roi_info.config(text=f"region covers {roi.mean() * 100:.1f}% of the field, "
+        self.roi_info.config(text=f"region covers "
+                                  f"{(self.drawn if self.mode.get() == 'drawn' else roi).mean() * 100:.1f}% of the field, "
                                   f"{area:,.0f} µm²  ({how})")
         if not roi.any():
             self.p_info.config(text="no region yet: draw one, or lower the region threshold")
@@ -713,7 +1005,7 @@ class ThresholdReview:
                     else f"automatic would be {med + self.params.puncta_k_sigma * sig:.4g}")
             utag = (f"; upper {upper:.4g} ({(upper - med) / sig:.1f} SD), brighter pixels "
                     f"left out" if upper is not None else "; no upper limit")
-            self.p_info.config(text=f"lower {k:.2f} SD above the region's median GFP "
+            self.p_info.config(text=f"lower {k:.2f} SD above the region's median {self.sig_name} "
                                     f"({ptag}){utag}; "
                                     f"{n_obj} object{'' if n_obj == 1 else 's'}"
                                     + (" (connected patches of selected pixels)"
@@ -735,11 +1027,15 @@ class ThresholdReview:
             self._redraw()
         if not self.roi.any():
             messagebox.showwarning("Region and puncta",
-                                   "The region is empty. Draw it on the GFP image or lower "
-                                   "the region threshold, or skip the image.",
+                                   f"The region is empty. Draw it on the {self.sig_name} image"
+                                   + ("" if self.draw_only else " or lower the region threshold")
+                                   + ", or skip the image.",
                                    parent=self.win)
             return
         decision = {"action": "accept", **self._region_decision()}
+        decision["outline_how"] = ("automatic, accepted unchanged" if self._drawn_is_auto() else
+                                   "automatic, corrected by hand" if self._auto_used else
+                                   "drawn by hand")
         if self.method.get() == "classifier":
             c = self.session.get("clf")
             if c is None or not c.trained:
