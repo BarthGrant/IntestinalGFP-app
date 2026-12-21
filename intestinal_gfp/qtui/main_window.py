@@ -251,7 +251,12 @@ class MainWindow(QMainWindow):
         ab = QPushButton("Add reference set…")
         ab.setToolTip("Copy a reference set (.json) into the reference folder.")
         ab.clicked.connect(self.add_ref_set)
-        c.body.addLayout(self._row("Reference set", self.ref_combo, fb, ab))
+        bb = QPushButton("Build reference set…")
+        bb.setToolTip("Measure a new reference set from lambda-scan images of the GFP strain "
+                      "and of animals without GFP (e.g. N2), taken with the settings of the "
+                      "images to be analysed.")
+        bb.clicked.connect(self.build_ref_set)
+        c.body.addLayout(self._row("Reference set", self.ref_combo, fb, ab, bb))
         self.ref_lbl = QLabel()
         self.ref_lbl.setObjectName("muted")
         self.ref_lbl.setWordWrap(True)
@@ -651,6 +656,22 @@ class MainWindow(QMainWindow):
         self._load_ref_sets(dst)
         self._ref_chosen()
 
+    def build_ref_set(self):
+        from .refbuilder import RefBuilderDialog
+        if not self.ref_folder and not self.choose_ref_folder(first_run=True):
+            return None
+
+        def saved(path):
+            self._load_ref_sets(path)
+            self._ref_chosen()
+            self.say(f"reference set saved: {path}")
+
+        dlg = RefBuilderDialog(self, self.ref_folder, on_saved=saved)
+        self._ref_builder = dlg
+        dlg.setWindowModality(Qt.ApplicationModal)
+        dlg.show()
+        return dlg
+
     def choose_af_controls(self):
         fs, _ = QFileDialog.getOpenFileNames(self, "Control images without GFP (same settings "
                                              "as the samples)", "", "Spectral images (*.czi)")
@@ -737,7 +758,7 @@ class MainWindow(QMainWindow):
         txt, warns = self._ref_text()
         self.ref_lbl.setText(txt or ("No reference sets in "
                                      f"{self.ref_folder or 'the built-in folder'}: add one "
-                                     "with 'Add reference set…'."))
+                                     "with 'Add reference set…' or 'Build reference set…'."))
         af = self._af_key()
         self.af_lbl.setText(f"{len(self.af_files)} control image(s)" if af == "controls" and self.af_files
                             else "")
