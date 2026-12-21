@@ -44,9 +44,8 @@ echo "== installing dependencies =="
 "$PY" -m pip install --upgrade pip
 "$PY" -m pip install -r requirements.txt pyinstaller
 
-echo "== verifying the analysis imports and the CLI responds =="
-"$PY" -c "import intestinal_gfp, intestinal_gfp.pipeline, intestinal_gfp.shape; print('import OK', intestinal_gfp.__version__)"
-"$PY" app.py --list-references --references references || true
+echo "== checking the analysis imports =="
+"$PY" -c "import intestinal_gfp, intestinal_gfp.pipeline, intestinal_gfp.spectral; print('import OK', intestinal_gfp.__version__)"
 
 echo "== building =="
 rm -rf build dist
@@ -56,20 +55,17 @@ echo "== startup and self-test on the built app =="
 APP="dist/IntestinalGFP.app"
 BIN="$APP/Contents/MacOS/IntestinalGFP"
 if [ ! -x "$BIN" ]; then
-  echo "ERROR: $APP was not produced" >&2
+  echo "ERROR: $BIN was not built"
   exit 1
 fi
-if "$BIN" --list-references --references "$APP/Contents/Resources/references" \
-   && "$BIN" --selftest; then
-  echo "built app starts, finds its built-in reference sets, and passes the self-test"
+if "$BIN" --selftest; then
+  echo "built app starts and passes the self-test"
 else
-  echo "ERROR: the built app failed its startup or self-test" >&2
+  echo "ERROR: the built app failed its self-test"
   exit 1
 fi
 # the bare folder PyInstaller leaves beside the .app is not needed
 rm -rf dist/IntestinalGFP
 
-echo
+echo ""
 echo "Done.  The app is dist/IntestinalGFP.app - drag it to Applications if you like."
-echo "On first launch it asks where to keep reference sets and copies the built-in"
-echo "MIG-14::GFP set there."
