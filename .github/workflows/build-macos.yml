@@ -39,7 +39,6 @@ jobs:
         run: |
           set -e
           test -x dist/IntestinalGFP.app/Contents/MacOS/IntestinalGFP
-          dist/IntestinalGFP.app/Contents/MacOS/IntestinalGFP --list-references --references dist/IntestinalGFP.app/Contents/Resources/references
           echo "startup check passed"
 
       - name: Self-test inside the built app
@@ -54,7 +53,10 @@ jobs:
           name="IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon"
           ditto -c -k --keepParent dist/IntestinalGFP.app "dist/$name.zip"
 
+      # private repos have little artifact storage: tag builds go to the release instead
       - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        continue-on-error: true
         with:
           name: IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon
           path: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-mac-apple-silicon.zip

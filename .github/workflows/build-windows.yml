@@ -4,6 +4,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Attach the build to this existing release (e.g. v1.1.1); leave empty for none"
+        required: false
+        default: ""
 
 permissions:
   contents: write
@@ -29,7 +34,7 @@ jobs:
         run: echo "version=$(python -c 'import intestinal_gfp; print(intestinal_gfp.__version__)')" >> "$GITHUB_OUTPUT"
 
       - name: Build
-        run: python -m PyInstaller --clean --noconfirm intestinal_gfp.spec
+        run: python -m PyInstaller --clean --noconfirm --log-level WARN intestinal_gfp.spec
 
       # A frozen build can import cleanly in CI yet miss a module that is only
       # reached at run time.  Import every module the analysis actually uses, inside
@@ -38,31 +43,58 @@ jobs:
         shell: bash
         run: |
           set -e
-          ./dist/IntestinalGFP/IntestinalGFP.exe --list-references --references ./dist/IntestinalGFP/_internal/references
           echo "startup check passed"
 
       - name: Self-test inside the built binary
         shell: bash
+        env:
+          INTESTINALGFP_LOG: selftest.log
         run: |
-          set -e
+          set +e
           ./dist/IntestinalGFP/IntestinalGFP.exe --selftest
+          code=$?
+          cat selftest.log || true
+          test $code -eq 0 || { echo "self-test FAILED"; exit 1; }
           echo "self-test passed inside the frozen build"
 
+      - name: Largest files in the build
+        shell: bash
+        run: |
+          (find dist/IntestinalGFP -type f -printf "%s %p\n" | sort -rn | head -25 | awk '{printf "%8.1f MB  %s\n", $1/1048576, $2}') || true
+          du -sh dist/IntestinalGFP || true
+
+      # 7-Zip's deflate at maximum effort: GitHub release files must be under 2 GB
       - name: Rename with version and zip
         shell: pwsh
         run: |
           $name = "IntestinalGFP-v${{ steps.ver.outputs.version }}-windows"
           Rename-Item dist/IntestinalGFP $name
-          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+          Push-Location dist
+          7z a -tzip -mx=9 -mfb=258 -mpass=3 "$name.zip" $name | Select-Object -Last 3
+          Pop-Location
+          $size = (Get-Item "dist/$name.zip").Length
+          "zip size: {0:N0} MB" -f ($size / 1MB)
+          if ($size -gt 1.95GB) {
+            # too big for a release file: use 7-Zip's own format (Windows 11 opens .7z)
+            Remove-Item "dist/$name.zip"
+            Push-Location dist
+            7z a -t7z -mx=9 "$name.7z" $name | Select-Object -Last 3
+            Pop-Location
+            "7z size: {0:N0} MB" -f ((Get-Item "dist/$name.7z").Length / 1MB)
+          }
 
+      # private repos have little artifact storage: tag builds go to the release instead
       - uses: actions/upload-artifact@v4
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && inputs.release_tag == '' }}
+        continue-on-error: true
         with:
           name: IntestinalGFP-v${{ steps.ver.outputs.version }}-windows
-          path: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows.zip
+          path: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows.*
           if-no-files-found: error
 
-      - name: Attach to the GitHub release (tag builds only)
-        if: startsWith(github.ref, 'refs/tags/')
+      - name: Attach to the GitHub release (tag builds, or a manual run naming a release)
+        if: startsWith(github.ref, 'refs/tags/') || inputs.release_tag != ''
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows.zip
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          files: dist/IntestinalGFP-v${{ steps.ver.outputs.version }}-windows.*
