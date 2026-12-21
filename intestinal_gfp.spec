@@ -37,6 +37,7 @@ a = Analysis(
         "intestinal_gfp.report", "intestinal_gfp.presets", "intestinal_gfp.params",
         "intestinal_gfp.figures", "intestinal_gfp.checks", "intestinal_gfp.autooutline",
         "intestinal_gfp.methods", "intestinal_gfp.update", "intestinal_gfp.colours",
+        "intestinal_gfp.fiji_rois", "intestinal_gfp.qtui.refbuilder", "matplotlib.patches",
         "intestinal_gfp.qtui", "intestinal_gfp.qtui.common", "intestinal_gfp.qtui.main_window",
         "intestinal_gfp.qtui.review", "gfpstats", "gfpstats.data", "gfpstats.stats",
         "gfpstats.plot", "gfpstats.statsapp", "gfpstats.qt_stats", "certifi", "czifile",

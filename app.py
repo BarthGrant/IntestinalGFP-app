@@ -130,7 +130,7 @@ def run_selftest() -> int:
             "intestinal_gfp.classifier", "intestinal_gfp.report", "intestinal_gfp.presets",
             "intestinal_gfp.figures", "intestinal_gfp.checks", "intestinal_gfp.autooutline",
             "intestinal_gfp.methods", "intestinal_gfp.update", "intestinal_gfp.colours",
-            "gfpstats", "gfpstats.data", "gfpstats.stats", "gfpstats.plot", "czifile",
+            "intestinal_gfp.fiji_rois", "gfpstats", "gfpstats.data", "gfpstats.stats", "gfpstats.plot", "czifile",
             "tifffile", "scipy.optimize", "skimage.segmentation", "sklearn.ensemble"]
     bad = []
     for m in mods:
@@ -161,6 +161,18 @@ def run_selftest() -> int:
     line("unmixing", f"GFP r={r_g:.3f}, autofluorescence r={r_a:.3f} against the truth")
     if r_g < 0.95 or r_a < 0.95:
         failures.append("unmixing")
+
+    # building a reference set: GFP regions in intestine are GFP + autofluorescence; the
+    # autofluorescence is removed by the non-negativity bound
+    from intestinal_gfp.references import remove_autofluorescence
+    g_n, a_n = rs.gfp / rs.gfp.sum(), rs.autofluor / rs.autofluor.sum()
+    mix = 0.55 * g_n + 0.45 * a_n
+    got = remove_autofluorescence(mix / mix.sum(), a_n)
+    r_b = float(np.corrcoef(got, g_n)[0, 1])
+    line("reference builder", f"GFP spectrum recovered from a GFP + autofluorescence region, "
+                              f"r={r_b:.4f}")
+    if r_b < 0.999:
+        failures.append("reference builder")
 
     # the whole analysis on the synthetic image
     td = tempfile.mkdtemp(prefix="igfp_selftest_")
@@ -245,6 +257,14 @@ def _qt_selftest(td: str, prep) -> str:
         if got.get("action") != "accept" or not got["mask"].any():
             raise RuntimeError("review window did not return an outline")
         msg += ", review"
+    from intestinal_gfp.qtui.refbuilder import RefBuilderDialog
+    rb = RefBuilderDialog(w, td)
+    rb.show()
+    app.processEvents()
+    if rb.grab().width() < 100:
+        raise RuntimeError("reference-set window did not draw")
+    rb.close()
+    msg += ", reference-set"
     sw = StatsWindow([os.path.join(td, "per_animal.csv")] if os.path.exists(
         os.path.join(td, "per_animal.csv")) else [])
     sw.show()

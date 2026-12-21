@@ -1,6 +1,6 @@
 # IntestinalGFP
 
-Version 2.0.0
+Version 2.1.0
 
 Quantifies GFP-tagged endosomal proteins (e.g. MIG-14::GFP) in the *C. elegans*
 intestine from **spectral (lambda) confocal images** (Zeiss LSM .czi). Each pixel's
@@ -10,7 +10,8 @@ spectrum is **unmixed** into the GFP and the gut's autofluorescence, the intesti
 Version 2 keeps the linear unmixing of IntestinalGFP 1.x unchanged and puts it in the
 windows, review, report and Stats of wormendosomeAPP 1.6: a step-by-step main window,
 one review window with keyboard shortcuts, quality flags, blind review, a draft Methods
-paragraph, one colour per condition and figure panels. With the same outlines and
+paragraph, one colour per condition and figure panels. Version 2.1 adds the
+**Build reference set** window (below), so new reference sets are made in the app itself. With the same outlines and
 thresholds it gives the same numbers as 1.5.1 (checked on Snap-2243 and Snap-2305:
 identical puncta counts, intensities, punctate fractions and autofluorescence numbers).
 
@@ -81,8 +82,34 @@ On every image the app checks:
 * **Age**: sets older than 90 days are flagged, as a reminder to check them against the
   session's control slide.
 
-To build a new reference set, use **Build reference set...** in IntestinalGFP 1.5.1 and
-add the saved .json here with **Add reference set...**.
+### Building a reference set
+
+**Build reference set...** (step 2) measures a new set from lambda-scan images taken with
+exactly the settings of the images you will analyse: images of the GFP strain, and of
+animals without GFP (e.g. N2) for the autofluorescence.
+
+1. **Open images...** - all must have the same bands (the window refuses others).
+2. Choose what the next region is - **signal** (named, e.g. GFP), **autofluorescence**,
+   **autofluorescence, 2nd genotype** (optional: the window reports the angle between the
+   two genotypes' autofluorescence and warns above 5°), or **another fluorophore**
+   (named, e.g. tagRFP-t, for a three-component set) - then **Draw** around it, take the
+   **Whole image**, or use outlines drawn in FIJI (**FIJI RoiSet...**).
+3. **Pixels used from each region**: every pixel, or only the brightest few percent.
+   The built-in MIG-14::GFP set is the brightest 1% of each whole image (4 GFP-strain
+   images, 3 N2 images); rebuilding it this way from those images reproduces it
+   (r = 0.99999999 GFP, 0.9999994 autofluorescence).
+4. **remove the autofluorescence in the GFP regions** (ticked by default): GFP regions in
+   the intestine also contain gut-granule autofluorescence, so the largest amount of the
+   autofluorescence spectrum that keeps every band non-negative is removed. Untick only
+   for regions without gut granules (e.g. coelomocytes).
+5. Check the spectra, the angle between them and any warnings, name the set and
+   **Save**. It goes into the reference folder and is selected in step 2. Each file's
+   spectrum is averaged with equal weight, so one large region cannot dominate. The set
+   records the source images, the acquisition settings, the band ranges and how it was
+   made.
+
+**Band ranges for an older set...** (in the same window) adds the band wavelength ranges
+to a set made before IntestinalGFP 1.5, from one image taken with its settings.
 
 **Autofluorescence spectrum from**: *the reference set*; *control images* (animals
 without GFP imaged the same day: the mean spectrum of their brightest granule pixels);
